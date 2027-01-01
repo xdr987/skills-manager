@@ -160,6 +160,8 @@ function SkillDetailPanelContent({
   const [descZh, setDescZh] = useState<string | null>(null);
   const [docZh, setDocZh] = useState<string | null>(null);
   const [translating, setTranslating] = useState(false);
+  /** Whether the user chose the language for the skill on screen. */
+  const zhChosenRef = useRef(false);
   const localRequestIdRef = useRef(0);
   const sourceRequestedRef = useRef<string | null>(null);
   const diffRequestedRef = useRef<string | null>(null);
@@ -209,15 +211,17 @@ function SkillDetailPanelContent({
 
   // Cached translations surface as the Chinese default: once a description
   // has been translated, reopening the sheet shows Chinese. The label only
-  // says 原文 when a translation is actually on screen.
+  // says 原文 when a translation is actually on screen. Once the user has
+  // picked a language here, a lookup that lands later must not flip it.
   useEffect(() => {
+    zhChosenRef.current = false;
     setDescZh(null);
     if (!skill.description) return;
     getCachedTranslation(skill.description)
       .then((cached) => {
         if (cached) {
           setDescZh(cached);
-          setShowZh(true);
+          if (!zhChosenRef.current) setShowZh(true);
         }
       })
       .catch(() => {});
@@ -310,13 +314,14 @@ function SkillDetailPanelContent({
       .then((cached) => {
         if (cached) {
           setDocZh(cached);
-          setShowZh(true);
+          if (!zhChosenRef.current) setShowZh(true);
         }
       })
       .catch(() => {});
   }, [skillId, activeDocContent]);
 
   const handleTranslate = async () => {
+    zhChosenRef.current = true;
     if (showZh && (descZh || docZh)) {
       setShowZh(false);
       return;

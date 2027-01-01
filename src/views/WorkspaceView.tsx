@@ -374,7 +374,11 @@ export function WorkspaceView() {
     ? `${localDetailSkill.agent}:${localDetailSkill.relative_path}`
     : null;
   const localDescText = localDetailSkill?.description ?? null;
+  /** Whether the user chose the language for the skill on screen; a cached
+   *  translation landing later must not flip that choice. */
+  const localZhChosenRef = useRef(false);
   useEffect(() => {
+    localZhChosenRef.current = false;
     setLocalShowZh(false);
     setLocalDescZh(null);
     setLocalDocZh(null);
@@ -387,7 +391,7 @@ export function WorkspaceView() {
       .then((cached) => {
         if (cached) {
           setLocalDescZh(cached);
-          setLocalShowZh(true);
+          if (!localZhChosenRef.current) setLocalShowZh(true);
         }
       })
       .catch(() => {});
@@ -399,7 +403,7 @@ export function WorkspaceView() {
       .then((cached) => {
         if (cached) {
           setLocalDocZh(cached);
-          setLocalShowZh(true);
+          if (!localZhChosenRef.current) setLocalShowZh(true);
         }
       })
       .catch(() => {});
@@ -414,6 +418,7 @@ export function WorkspaceView() {
   }, [detailsDismissVersion]);
 
   const handleTranslateLocal = async () => {
+    localZhChosenRef.current = true;
     if (localZhLabel) {
       setLocalShowZh(false);
       return;

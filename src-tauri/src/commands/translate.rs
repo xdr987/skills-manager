@@ -142,7 +142,7 @@ pub async fn generate_missing_notes(
 
         let mut generated = 0usize;
         let mut first_request = true;
-        let mut pace = |first: &mut bool| {
+        let pace = |first: &mut bool| {
             if !*first {
                 std::thread::sleep(SUMMARY_PACING);
             }
@@ -170,7 +170,6 @@ pub async fn generate_missing_notes(
         // ── Agent-local skills (center-matched ones were just covered) ──
         let all_managed = store.get_all_skills().map_err(AppError::db)?;
         let all_targets = store.get_all_targets().map_err(AppError::db)?;
-        let central_notes = store.get_notes_map().map_err(AppError::db)?;
         for (adapter, skills) in collect_installed_local_skills(&store) {
             let local_notes = store.get_local_notes_map(&adapter.key).map_err(AppError::db)?;
             for skill in skills {

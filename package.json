@@ -1,7 +1,7 @@
 {
   "name": "skills-manager",
   "private": true,
-  "version": "1.51.0-cn.2",
+  "version": "1.51.0-cn.3",
   "license": "MIT",
   "type": "module",
   "scripts": {

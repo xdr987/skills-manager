@@ -8,7 +8,12 @@ use super::audit_log::{AuditDraft, AuditEntry, MAX_ENTRIES as AUDIT_MAX_ENTRIES}
 use super::crypto;
 
 /// Settings keys whose values are encrypted at rest with AES-256-GCM.
-const SENSITIVE_KEYS: &[&str] = &["proxy_url", "git_backup_remote_url"];
+const SENSITIVE_KEYS: &[&str] = &[
+    "proxy_url",
+    "git_backup_remote_url",
+    "baidu_api_key",
+    "llm_api_key",
+];
 
 pub struct SkillStore {
     conn: Mutex<Connection>,
@@ -1403,10 +1408,17 @@ impl SkillStore {
     }
 
     pub fn save_cached_translation(&self, source_hash: &str, translated: &str) -> Result<()> {
+        const MAX_TRANSLATION_CACHE_ENTRIES: i64 = 2000;
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO translation_cache (source_hash, translated, updated_at) VALUES (?1, ?2, ?3)",
             params![source_hash, translated, chrono::Utc::now().timestamp_millis()],
+        )?;
+        conn.execute(
+            "DELETE FROM translation_cache WHERE source_hash NOT IN (
+                SELECT source_hash FROM translation_cache ORDER BY updated_at DESC LIMIT ?1
+            )",
+            params![MAX_TRANSLATION_CACHE_ENTRIES],
         )?;
         Ok(())
     }

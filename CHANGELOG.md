@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Agent and project pages label only what needs attention** — Skills that are in sync no longer say so (#815).
 - **Removing a skill from an agent has its own icon** — It used to look the same as deleting files (#815).
 - **Chinese (CN) build** — Merged up to this release. Notes work as described above: they are searchable, and clicking a note on a card edits it. **Generate Chinese notes** still has the AI write a short Chinese note for every skill without one, notes also show and edit on agent pages, and existing notes are migrated. The **Translate** button on the detail, agent and install pages moved to the top right, and translated content reopens in Chinese. The in-app update check only looks at the CN build's own releases.
+  - **1.51.0-cn.3 improvements**: Encrypt Baidu Translate and LLM API keys at rest with AES-256-GCM; enforce direct connection for Baidu Translate with HTTP 429 retry and CommonMark fenced code block (`~~~` / nested backticks) handling; smart direct/proxy routing for LLM endpoints with client reuse, 429 retry and per-item fault tolerance during batch note generation; cap translation cache at 2,000 entries.
 
 ### Developer & Governance
 - The app's install commands return the ids of the installed skills. The CLI is unchanged (#814).

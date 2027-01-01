@@ -72,13 +72,27 @@ fn display_description(central_path: &str, fallback: Option<&str>) -> Option<Str
         .filter(|s| !s.is_empty())
 }
 
+/// Cache key scoped by target language so future target languages never collide.
+fn translation_cache_key(to: &str, text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(to.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(text.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Legacy cache key (raw text SHA-256) kept for read fallback.
+fn legacy_translation_cache_key(text: &str) -> String {
+    hex::encode(Sha256::digest(text.as_bytes()))
+}
+
 /// Translate a skill's English description / document into Chinese through the
 /// Baidu Translate API configured in Settings. Results are cached by the
-/// SHA-256 of the source text: repeated clicks on unchanged content are free
-/// and instant, and any content update produces a new hash (and a fresh
-/// translation). The free tier is paced at one request per second inside
-/// [`translate_api`], so this runs on the blocking pool like every other
-/// network command.
+/// SHA-256 of `(target_lang, source_text)`: repeated clicks on unchanged
+/// content are free and instant, and any content update produces a new hash
+/// (and a fresh translation). The free tier is paced at one request per second
+/// inside [`translate_api`], so this runs on the blocking pool like every
+/// other network command.
 #[tauri::command]
 pub async fn translate_text(
     text: String,
@@ -86,8 +100,12 @@ pub async fn translate_text(
 ) -> Result<String, AppError> {
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let source_hash = hex::encode(Sha256::digest(text.as_bytes()));
+        let source_hash = translation_cache_key("zh", &text);
         if let Ok(Some(cached)) = store.get_cached_translation(&source_hash) {
+            return Ok(cached);
+        }
+        let legacy_hash = legacy_translation_cache_key(&text);
+        if let Ok(Some(cached)) = store.get_cached_translation(&legacy_hash) {
             return Ok(cached);
         }
         let (app_id, api_key) = baidu_credentials(&store)?;
@@ -111,8 +129,12 @@ pub async fn get_cached_translation(
 ) -> Result<Option<String>, AppError> {
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let source_hash = hex::encode(Sha256::digest(text.as_bytes()));
-        store.get_cached_translation(&source_hash).map_err(AppError::db)
+        let source_hash = translation_cache_key("zh", &text);
+        if let Some(cached) = store.get_cached_translation(&source_hash).map_err(AppError::db)? {
+            return Ok(Some(cached));
+        }
+        let legacy_hash = legacy_translation_cache_key(&text);
+        store.get_cached_translation(&legacy_hash).map_err(AppError::db)
     })
     .await?
 }
@@ -128,19 +150,41 @@ pub async fn generate_missing_notes(
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let (base_url, api_key, model) = llm_credentials(&store)?;
+        let proxy_url = store.proxy_url();
+        let client = llm_api::build_client(&base_url, proxy_url.as_deref(), 30)
+            .map_err(AppError::network)?;
+
         let summarize = |description: &str| -> Result<String, AppError> {
-            llm_api::chat_completion(
-                &base_url,
-                &api_key,
-                &model,
-                SUMMARY_SYSTEM_PROMPT,
-                description,
-                60,
-            )
-            .map_err(AppError::network)
+            let mut last_err = None;
+            for attempt in 1..=3u64 {
+                match llm_api::chat_completion_with_client(
+                    &client,
+                    &base_url,
+                    &api_key,
+                    &model,
+                    SUMMARY_SYSTEM_PROMPT,
+                    description,
+                    60,
+                ) {
+                    Ok(summary) => return Ok(summary),
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if msg.contains("HTTP 429") && attempt < 3 {
+                            std::thread::sleep(Duration::from_millis(1500 * attempt));
+                            last_err = Some(err);
+                            continue;
+                        }
+                        return Err(AppError::network(err));
+                    }
+                }
+            }
+            Err(AppError::network(
+                last_err.unwrap_or_else(|| anyhow::anyhow!("LLM request failed")),
+            ))
         };
 
         let mut generated = 0usize;
+        let mut first_error: Option<AppError> = None;
         let mut first_request = true;
         let pace = |first: &mut bool| {
             if !*first {
@@ -160,11 +204,20 @@ pub async fn generate_missing_notes(
                 continue;
             };
             pace(&mut first_request);
-            let summary = summarize(&description)?;
-            store
-                .set_note_for_skill(&skill.id, &summary)
-                .map_err(AppError::db)?;
-            generated += 1;
+            match summarize(&description) {
+                Ok(summary) => {
+                    store
+                        .set_note_for_skill(&skill.id, &summary)
+                        .map_err(AppError::db)?;
+                    generated += 1;
+                }
+                Err(err) => {
+                    log::warn!("Failed to generate note for '{}': {}", skill.name, err);
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
         }
 
         // ── Agent-local skills (center-matched ones were just covered) ──
@@ -186,11 +239,31 @@ pub async fn generate_missing_notes(
                     continue;
                 };
                 pace(&mut first_request);
-                let summary = summarize(&description)?;
-                store
-                    .set_local_skill_notes(&adapter.key, &skill.relative_path, Some(&summary))
-                    .map_err(AppError::db)?;
-                generated += 1;
+                match summarize(&description) {
+                    Ok(summary) => {
+                        store
+                            .set_local_skill_notes(&adapter.key, &skill.relative_path, Some(&summary))
+                            .map_err(AppError::db)?;
+                        generated += 1;
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "Failed to generate local note for '{}/{}': {}",
+                            adapter.key,
+                            skill.relative_path,
+                            err
+                        );
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+
+        if generated == 0 {
+            if let Some(err) = first_error {
+                return Err(err);
             }
         }
 

@@ -11,6 +11,7 @@ const ENDPOINT: &str = "https://fanyi-api.baidu.com/api/trans/vip/translate";
 fn build_direct_client(timeout_secs: u64) -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
         .user_agent("skills-manager")
+        .no_proxy()
         .timeout(std::time::Duration::from_secs(timeout_secs))
         .build()
         .context("Failed to build HTTP client")
@@ -86,6 +87,21 @@ pub fn translate_text(
     Ok(out)
 }
 
+/// Parse a CommonMark-style opening/closing fence (` ``` ` or `~~~`, length >= 3).
+fn parse_fence_line(line: &str) -> Option<(char, usize, &str)> {
+    let trimmed = line.trim_start();
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    if count < 3 {
+        return None;
+    }
+    let rest = &trimmed[first.len_utf8() * count..];
+    Some((first, count, rest))
+}
+
 /// Split the document at fenced code blocks: everything inside (and the fence
 /// markers themselves) is verbatim, the rest is translatable.
 fn split_code_segments(text: &str) -> Vec<Segment> {
@@ -104,13 +120,26 @@ fn split_code_segments(text: &str) -> Vec<Segment> {
     let mut segments = Vec::new();
     let mut buf = String::new();
     let mut buf_verbatim: Option<bool> = None;
-    let mut in_fence = false;
+    let mut open_fence: Option<(char, usize)> = None;
 
     for line in text.split_inclusive('\n') {
-        let is_marker = line.trim_start().starts_with("```");
-        let verbatim = in_fence || is_marker;
-        if is_marker {
-            in_fence = !in_fence;
+        let mut verbatim = open_fence.is_some();
+        if let Some((ch, len, rest)) = parse_fence_line(line) {
+            match open_fence {
+                Some((open_ch, open_len)) => {
+                    if ch == open_ch && len >= open_len && rest.trim().is_empty() {
+                        verbatim = true;
+                        open_fence = None;
+                    }
+                }
+                None => {
+                    // Backtick info strings cannot contain another backtick per CommonMark.
+                    if !(ch == '`' && rest.contains('`')) {
+                        verbatim = true;
+                        open_fence = Some((ch, len));
+                    }
+                }
+            }
         }
         if buf_verbatim != Some(verbatim) {
             flush(&mut buf, buf_verbatim, &mut segments);
@@ -222,11 +251,22 @@ fn translate_chunk(
             ("salt", salt_str.as_str()),
             ("sign", sign.as_str()),
         ];
-        let response: BaiduTranslateResponse = client
+        let http_resp = client
             .post(ENDPOINT)
             .form(&form)
             .send()
-            .context("Failed to reach Baidu Translate")?
+            .context("Failed to reach Baidu Translate")?;
+        let status = http_resp.status();
+        if status.as_u16() == 429 && attempt < 3 {
+            std::thread::sleep(Duration::from_millis(1500));
+            continue;
+        }
+        if !status.is_success() {
+            let body = http_resp.text().unwrap_or_default();
+            let snippet: String = body.trim().chars().take(200).collect();
+            bail!("Baidu Translate HTTP {}: {}", status.as_u16(), snippet);
+        }
+        let response: BaiduTranslateResponse = http_resp
             .json()
             .context("Failed to parse Baidu Translate response")?;
         let error_code = response.error_code.clone();
@@ -270,6 +310,28 @@ mod tests {
             panic!("expected verbatim segment");
         };
         assert_eq!(code, "```bash\nnpm install foo\n```\n");
+    }
+
+    #[test]
+    fn tilde_code_fences_pass_through_verbatim() {
+        let doc = "Intro.\n~~~\necho hi\n~~~\nOutro.\n";
+        let segments = split_code_segments(doc);
+        assert_eq!(segments.len(), 3);
+        let Segment::Verbatim(code) = &segments[1] else {
+            panic!("expected verbatim segment");
+        };
+        assert_eq!(code, "~~~\necho hi\n~~~\n");
+    }
+
+    #[test]
+    fn nested_backtick_fences_do_not_close_early() {
+        let doc = "Before.\n````markdown\n```bash\necho 1\n```\n````\nAfter.\n";
+        let segments = split_code_segments(doc);
+        assert_eq!(segments.len(), 3);
+        let Segment::Verbatim(code) = &segments[1] else {
+            panic!("expected verbatim segment");
+        };
+        assert_eq!(code, "````markdown\n```bash\necho 1\n```\n````\n");
     }
 
     #[test]

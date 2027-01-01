@@ -65,11 +65,11 @@ pub fn should_bypass_proxy(base_url: &str) -> bool {
     if host.is_empty() {
         return false;
     }
-    if matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") || host.ends_with(".cn") {
+    if matches!(host, "localhost" | "127.0.0.1" | "::1") || host.ends_with(".cn") {
         return true;
     }
     matches!(
-        host.as_str(),
+        host,
         "api.deepseek.com"
             | "dashscope.aliyuncs.com"
             | "qianfan.baidubce.com"

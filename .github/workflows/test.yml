@@ -10,6 +10,8 @@ on:
     paths:
       - 'src-tauri/**'
       - '.github/workflows/test.yml'
+  # CN fork: the work happens on cn-features, so allow a run on demand.
+  workflow_dispatch:
 
 permissions:
   contents: read

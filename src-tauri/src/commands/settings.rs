@@ -744,7 +744,7 @@ mod tests {
         assert_eq!(version, "1.44.0");
         assert_eq!(
             url,
-            "https://github.com/xingkongliang/skills-manager/releases/tag/v1.44.0"
+            "https://github.com/xdr987/skills-manager/releases/tag/v1.44.0"
         );
     }
 

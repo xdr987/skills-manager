@@ -548,7 +548,8 @@ mod tests {
         )
         .unwrap();
         conn.execute_batch(
-            "CREATE TABLE skill_notes (
+            "INSERT INTO skills (id, name, source_type, central_path) VALUES ('gone','gone','local','/gone');
+            CREATE TABLE skill_notes (
                 skill_id TEXT PRIMARY KEY REFERENCES skills(id) ON DELETE CASCADE,
                 notes TEXT NOT NULL
             );

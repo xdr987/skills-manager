@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::{content_hash, skill_metadata};
@@ -40,11 +41,20 @@ pub struct ProjectSkillInfo {
     /// maps to the library, otherwise the agent-local note keyed by path.
     #[serde(default)]
     pub notes: Option<String>,
+    /// Set when the skill sits in a folder the agent also reads, such as the
+    /// shared `~/.agents/skills`, rather than in its own (#696). Read-only.
+    #[serde(default)]
+    pub shared_from: Option<String>,
     #[serde(skip_serializing)]
     pub last_modified_at: Option<i64>,
     #[serde(skip_serializing)]
     pub content_hash: Option<String>,
 }
+
+/// What a skill directory held when this scan first read it, by its real path.
+/// Links from several agents to one skill are common, and hashing reads every
+/// file (#765).
+type ScannedContent = HashMap<PathBuf, (String, Option<i64>)>;
 
 /// Read skills from all configured agents' project-level skill directories.
 pub fn read_project_skills(
@@ -52,6 +62,7 @@ pub fn read_project_skills(
     agent_configs: &[AgentSkillConfig],
 ) -> Vec<ProjectSkillInfo> {
     let mut skills = Vec::new();
+    let mut scanned = ScannedContent::new();
 
     for config in agent_configs {
         let skills_dir = project_path.join(&config.relative_skills_dir);
@@ -63,6 +74,7 @@ pub fn read_project_skills(
             &config.key,
             &config.display_name,
             &mut skills,
+            &mut scanned,
             true,
         );
         read_skills_from_dir(
@@ -71,6 +83,7 @@ pub fn read_project_skills(
             &config.key,
             &config.display_name,
             &mut skills,
+            &mut scanned,
             true,
         );
     }
@@ -87,12 +100,14 @@ pub fn read_linked_workspace_skills(
     recursive: bool,
 ) -> Vec<ProjectSkillInfo> {
     let mut skills = Vec::new();
+    let mut scanned = ScannedContent::new();
     read_skills_from_dir(
         skills_root,
         true,
         agent_key,
         agent_display_name,
         &mut skills,
+        &mut scanned,
         recursive,
     );
     if let Some(disabled_root) = disabled_root {
@@ -102,6 +117,7 @@ pub fn read_linked_workspace_skills(
             agent_key,
             agent_display_name,
             &mut skills,
+            &mut scanned,
             recursive,
         );
     }
@@ -128,6 +144,7 @@ fn read_skills_from_dir(
     agent: &str,
     agent_display_name: &str,
     skills: &mut Vec<ProjectSkillInfo>,
+    scanned: &mut ScannedContent,
     recursive: bool,
 ) {
     if !dir.is_dir() {
@@ -144,6 +161,7 @@ fn read_skills_from_dir(
         agent,
         agent_display_name,
         skills,
+        scanned,
         &mut visited,
         recursive,
     );
@@ -156,6 +174,7 @@ fn read_skills_from_dir_recursive(
     agent: &str,
     agent_display_name: &str,
     skills: &mut Vec<ProjectSkillInfo>,
+    scanned: &mut ScannedContent,
     visited: &mut std::collections::HashSet<PathBuf>,
     recursive: bool,
 ) {
@@ -193,9 +212,17 @@ fn read_skills_from_dir_recursive(
             // walks per skill: `hash_directory`, plus `latest_modified_millis`
             // which called `canonicalize()` on every node, so the workspace
             // scan cost scaled at ~3× the necessary syscalls per skill.
-            let content_entries = content_hash::list_content_files(&path);
-            let content_hash = Some(content_hash::hash_entries(&content_entries));
-            let last_modified_at = content_hash::latest_modified_ms(&content_entries);
+            let real_path = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            let (content_hash, last_modified_at) = scanned
+                .entry(real_path)
+                .or_insert_with(|| {
+                    let entries = content_hash::list_content_files(&path);
+                    (
+                        content_hash::hash_entries(&entries),
+                        content_hash::latest_modified_ms(&entries),
+                    )
+                })
+                .clone();
 
             skills.push(ProjectSkillInfo {
                 name,
@@ -207,14 +234,15 @@ fn read_skills_from_dir_recursive(
                 enabled,
                 agent: agent.to_string(),
                 agent_display_name: agent_display_name.to_string(),
-                  tags: Vec::new(),
-                  in_center: false,
-                  sync_status: "project_only".to_string(),
-                  center_skill_id: None,
-                  notes: None,
-                  last_modified_at,
-                  content_hash,
-              });
+                tags: Vec::new(),
+                in_center: false,
+                sync_status: "project_only".to_string(),
+                center_skill_id: None,
+                shared_from: None,
+                notes: None,
+                last_modified_at,
+                content_hash: Some(content_hash),
+            });
             continue;
         }
 
@@ -240,6 +268,7 @@ fn read_skills_from_dir_recursive(
             agent,
             agent_display_name,
             skills,
+            scanned,
             visited,
             recursive,
         );
@@ -349,6 +378,56 @@ mod tests {
         assert_eq!(skills[0].dir_name, "web-search");
         assert_eq!(skills[0].relative_path, "research/web-search");
         assert_eq!(skills[0].name, "Web Search");
+    }
+
+    /// Links to one skill share its hash. A copy of the same name is a skill of
+    /// its own, edits and all.
+    #[cfg(unix)]
+    #[test]
+    fn linked_skills_share_a_hash_and_an_edited_copy_keeps_its_own() {
+        let tmp = tempdir().unwrap();
+        let library = tmp.path().join("library").join("demo");
+        fs::create_dir_all(&library).unwrap();
+        fs::write(library.join("SKILL.md"), "# Library").unwrap();
+        let project = tmp.path().join("project");
+        let configs: Vec<_> = ["a", "b", "c"]
+            .iter()
+            .map(|key| AgentSkillConfig {
+                key: key.to_string(),
+                display_name: key.to_string(),
+                relative_skills_dir: format!(".{key}/skills"),
+            })
+            .collect();
+        for config in &configs {
+            fs::create_dir_all(project.join(&config.relative_skills_dir)).unwrap();
+        }
+        for key in ["a", "c"] {
+            let link = project.join(format!(".{key}/skills/demo"));
+            std::os::unix::fs::symlink(&library, link).unwrap();
+        }
+        let copy = project.join(".b/skills/demo");
+        fs::create_dir_all(&copy).unwrap();
+        fs::write(copy.join("SKILL.md"), "# Edited").unwrap();
+
+        let files_read = || super::content_hash::FILES_READ.with(|count| count.get());
+        let before = files_read();
+        let skills = read_project_skills(&project, &configs);
+        assert_eq!(files_read() - before, 2, "one library file, one edited copy");
+
+        let hash = |dir: &std::path::Path| Some(super::content_hash::hash_directory(dir).unwrap());
+        let mut found: Vec<_> = skills
+            .into_iter()
+            .map(|skill| (skill.agent, skill.content_hash))
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                ("a".to_string(), hash(&library)),
+                ("b".to_string(), hash(&copy)),
+                ("c".to_string(), hash(&library)),
+            ]
+        );
     }
 
     #[test]

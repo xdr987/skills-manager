@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use rusqlite::Connection;
 
 /// Current schema version. Bump this when adding a new migration.
-const LATEST_VERSION: u32 = 12;
+const LATEST_VERSION: u32 = 13;
 
 /// Run all pending migrations on the database.
 ///
@@ -59,6 +59,7 @@ fn migrate_step(conn: &Connection, from_version: u32) -> Result<()> {
         9 => migrate_v9_to_v10(conn),
         10 => migrate_v10_to_v11(conn),
         11 => migrate_v11_to_v12(conn),
+        12 => migrate_v12_to_v13(conn),
         _ => bail!("unknown migration version: {from_version}"),
     }
 }
@@ -341,15 +342,16 @@ fn migrate_v8_to_v9(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// v9 → v10: free-form per-skill notes (user annotations, e.g. a Chinese
-/// summary of an English skill). Mirrors `skill_tags`: a side table keyed by
-/// skill id, backed up through the sync metadata files.
+/// v9 → v10: the user's own notes on skills, kept only in this database
+/// (never in SKILL.md or the Git backup). No foreign key on purpose: restoring
+/// an older snapshot or a reindex can drop a skill row and bring the same id
+/// back later, and the note must survive that. Removing the skill deletes it.
 fn migrate_v9_to_v10(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS skill_notes (
-            skill_id TEXT PRIMARY KEY REFERENCES skills(id) ON DELETE CASCADE,
-            notes TEXT NOT NULL
+            skill_id TEXT PRIMARY KEY,
+            note TEXT NOT NULL
         );
         ",
     )?;
@@ -389,6 +391,29 @@ fn migrate_v11_to_v12(conn: &Connection) -> Result<()> {
         );
         ",
     )?;
+    Ok(())
+}
+
+/// v12 → v13: bring `skill_notes` to the shape upstream settled on. CN builds
+/// up to v12 created the table first, with a `notes` column and a foreign key
+/// to `skills` (so a reindex that dropped the skill row took the note with
+/// it). Rebuild the table without the key and rename the column, keeping every
+/// note. Databases that already have the upstream shape are left alone.
+fn migrate_v12_to_v13(conn: &Connection) -> Result<()> {
+    if has_column(conn, "skill_notes", "notes")? {
+        conn.execute_batch(
+            "
+            CREATE TABLE skill_notes_migrated (
+                skill_id TEXT PRIMARY KEY,
+                note TEXT NOT NULL
+            );
+            INSERT INTO skill_notes_migrated (skill_id, note)
+                SELECT skill_id, TRIM(notes) FROM skill_notes WHERE TRIM(COALESCE(notes, '')) <> '';
+            DROP TABLE skill_notes;
+            ALTER TABLE skill_notes_migrated RENAME TO skill_notes;
+            ",
+        )?;
+    }
     Ok(())
 }
 
@@ -458,8 +483,103 @@ mod tests {
         assert!(tables.contains(&"scenarios".to_string()));
         assert!(tables.contains(&"projects".to_string()));
         assert!(tables.contains(&"skill_tags".to_string()));
+        assert!(tables.contains(&"skill_notes".to_string()));
         assert!(tables.contains(&"scenario_skill_tools".to_string()));
         assert!(tables.contains(&"audit_log".to_string()));
+    }
+
+    #[test]
+    fn test_v9_database_upgrades_with_skill_notes() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+
+        // Build a v9 database: everything except the new skill_notes table.
+        run_migrations(&conn).unwrap();
+        conn.execute("DROP TABLE skill_notes", []).unwrap();
+        conn.pragma_update(None, "user_version", 9).unwrap();
+
+        conn.execute(
+            "INSERT INTO skills (id, name, source_type, central_path) VALUES ('s1','one','local','/one')",
+            [],
+        )
+        .unwrap();
+
+        run_migrations(&conn).unwrap();
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, LATEST_VERSION);
+
+        let exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='skill_notes'",
+                [],
+                |_| Ok(true),
+            )
+            .unwrap_or(false);
+        assert!(exists, "v9 → v10 must create skill_notes");
+
+        // A note outlives its skill row: a restore or reindex can drop the
+        // row and bring the same id back.
+        conn.execute(
+            "INSERT INTO skill_notes (skill_id, note) VALUES ('s1','hello')",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM skills WHERE id='s1'", []).unwrap();
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM skill_notes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 1, "note must survive its skill row");
+    }
+
+    #[test]
+    fn test_v12_cn_database_converts_legacy_skill_notes() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+
+        // Build a CN v12 database: the first `skill_notes`, keyed to `skills`
+        // with a `notes` column.
+        run_migrations(&conn).unwrap();
+        conn.execute("DROP TABLE skill_notes", []).unwrap();
+        conn.execute(
+            "INSERT INTO skills (id, name, source_type, central_path) VALUES ('s1','one','local','/one')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE skill_notes (
+                skill_id TEXT PRIMARY KEY REFERENCES skills(id) ON DELETE CASCADE,
+                notes TEXT NOT NULL
+            );
+            INSERT INTO skill_notes (skill_id, notes) VALUES ('s1', ' 中文概括 ');
+            INSERT INTO skill_notes (skill_id, notes) VALUES ('gone', '');
+            ",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 12).unwrap();
+
+        run_migrations(&conn).unwrap();
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, LATEST_VERSION);
+
+        let note: String = conn
+            .query_row("SELECT note FROM skill_notes WHERE skill_id = 's1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(note, "中文概括");
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM skill_notes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 1, "blank notes are dropped");
+
+        // Upstream shape: no foreign key, so the note outlives its skill row.
+        conn.execute("DELETE FROM skills WHERE id='s1'", []).unwrap();
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM skill_notes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 1);
     }
 
     #[test]

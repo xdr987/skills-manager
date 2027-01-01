@@ -1296,42 +1296,60 @@ impl SkillStore {
         Ok(map)
     }
 
-    // ── Skill Notes ──
+    // ── Skill notes: the user's own, kept only in this database (never in
+    // SKILL.md or the Git backup), so upstream updates cannot touch them ──
 
     pub fn get_notes_map(&self) -> Result<std::collections::HashMap<String, String>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt =
-            conn.prepare("SELECT skill_id, notes FROM skill_notes ORDER BY skill_id")?;
+        let mut stmt = conn.prepare("SELECT skill_id, note FROM skill_notes")?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        let mut map = std::collections::HashMap::new();
+        for row in rows {
+            let (skill_id, note) = row?;
+            map.insert(skill_id, note);
+        }
+        Ok(map)
     }
 
-    /// Set (or clear, with `None`) the user notes on one skill.
-    pub fn set_notes_for_skill(&self, skill_id: &str, notes: Option<&str>) -> Result<()> {
+    pub fn get_note_for_skill(&self, skill_id: &str) -> Result<Option<String>> {
         let conn = self.conn.lock().unwrap();
-        match notes.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(text) => {
-                conn.execute(
-                    "INSERT OR REPLACE INTO skill_notes (skill_id, notes) VALUES (?1, ?2)",
-                    params![skill_id, text],
-                )?;
-            }
-            None => {
-                conn.execute(
-                    "DELETE FROM skill_notes WHERE skill_id = ?1",
-                    params![skill_id],
-                )?;
-            }
+        let mut stmt = conn.prepare("SELECT note FROM skill_notes WHERE skill_id = ?1")?;
+        let mut rows = stmt.query_map(params![skill_id], |row| row.get::<_, String>(0))?;
+        Ok(rows.next().transpose()?)
+    }
+
+    /// Notes are one line: line breaks become spaces, ends are trimmed. The
+    /// CLI reports the same value it saves.
+    pub fn normalize_note(note: &str) -> String {
+        note.replace(['\r', '\n'], " ").trim().to_string()
+    }
+
+    pub fn set_note_for_skill(&self, skill_id: &str, note: &str) -> Result<()> {
+        let note = Self::normalize_note(note);
+        let note = note.as_str();
+        let conn = self.conn.lock().unwrap();
+        if note.is_empty() {
+            conn.execute(
+                "DELETE FROM skill_notes WHERE skill_id = ?1",
+                params![skill_id],
+            )?;
+        } else {
+            conn.execute(
+                "INSERT INTO skill_notes (skill_id, note) VALUES (?1, ?2) \
+                 ON CONFLICT(skill_id) DO UPDATE SET note = excluded.note",
+                params![skill_id, note],
+            )?;
         }
         Ok(())
     }
 
-    // ── Agent-local skill notes ──
+    // ── Agent-local skill notes (CN): skills that exist only inside one
+    // agent's directory have no central record to hang a `skill_notes` row on.
+    // Keyed by the agent tool plus the skill's path relative to that agent's
+    // skills root, so the note follows the folder. Database-only, like above. ──
 
-    /// Notes for skills that exist only inside one agent's directory, keyed by
-    /// the skill's path relative to that agent's skills root.
     pub fn get_local_notes_map(
         &self,
         tool: &str,
@@ -1346,7 +1364,8 @@ impl SkillStore {
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
-    /// Set (or clear, with `None`) the notes on one agent-local skill.
+    /// Set (or clear, with `None`) the note on one agent-local skill. One line,
+    /// like a library note.
     pub fn set_local_skill_notes(
         &self,
         tool: &str,
@@ -1354,7 +1373,7 @@ impl SkillStore {
         notes: Option<&str>,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        match notes.map(str::trim).filter(|s| !s.is_empty()) {
+        match notes.map(Self::normalize_note).filter(|s| !s.is_empty()) {
             Some(text) => {
                 conn.execute(
                     "INSERT OR REPLACE INTO local_skill_notes (tool, relative_path, notes, updated_at) VALUES (?1, ?2, ?3, ?4)",
@@ -1371,7 +1390,7 @@ impl SkillStore {
         Ok(())
     }
 
-    // ── Translation cache ──
+    // ── Translation cache (CN) ──
 
     /// Cached translation for a source-text hash, if any. Keyed by content, so
     /// unchanged text always hits while any update misses naturally.

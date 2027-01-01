@@ -14,53 +14,68 @@ import {
   ArrowUpCircle,
   Wrench,
   Loader2,
-  X,
-  Plus,
   SquareCheck,
   Square,
   GripVertical,
-  CircleSlash,
   Circle,
   ChevronDown,
   ChevronRight,
   FolderTree,
+  Languages,
   Pencil,
   Share2,
   Tag,
   Trash2,
-  Languages,
+  Download,
+  Plus,
+  X,
 } from "lucide-react";
 import { open as dialogOpen } from "@tauri-apps/plugin-dialog";
 import { useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { cn } from "../utils";
+import { cn, keepAvailable } from "../utils";
+import { warnKeptCopies } from "../lib/keptCopies";
 import { useApp } from "../context/AppContext";
 import { useSkillViewMode } from "../hooks/useSkillViewMode";
 import { useMultiSelect } from "../hooks/useMultiSelect";
+import { useGuardedRemoval } from "../hooks/useGuardedRemoval";
+import { usePresetAdd } from "../hooks/usePresetAdd";
+import { alsoReadBy, readersOf } from "../lib/sharedFolders";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { TagRenameDialog } from "../components/TagRenameDialog";
 import { SkillDetailPanel } from "../components/SkillDetailPanel";
+import { HeldBackDialog } from "../components/HeldBackDialog";
 import { MultiSelectToolbar } from "../components/MultiSelectToolbar";
+import { AgentControlSetupCard } from "../components/AgentControlSetupCard";
+import { NewRepoSkillsNotice } from "../components/NewRepoSkillsNotice";
 import { BatchTagDialog } from "../components/BatchTagDialog";
 import { BatchSyncAgentDialog } from "../components/BatchSyncAgentDialog";
-import { SyncDots } from "../components/SyncDots";
+import { AgentDots, type AgentDot } from "../components/AgentDots";
 import { ToggleSwitch } from "../components/ToggleSwitch";
-import { CardActionMenu } from "../components/CardActionMenu";
+import { CardActionMenu, type CardAction } from "../components/CardActionMenu";
+import { SkillTagEditor } from "../components/SkillTagEditor";
+import { SkillNoteEditor } from "../components/SkillNoteEditor";
 import * as api from "../lib/tauri";
-import { getTagActiveColor, getTagColor, pruneStaleTagFilters, UNTAGGED_FILTER } from "../lib/skillTags";
+import { getTagColor, pruneStaleTagFilters, UNTAGGED_FILTER } from "../lib/skillTags";
 import type {
   ManagedSkill,
+  Preset,
   ToolInfo,
   GitBackupStatus,
-  SkillToolToggle,
 } from "../lib/tauri";
 import { getErrorMessage, getErrorKind } from "../lib/error";
+import { getPresetIconOption } from "../lib/presetIcons";
 import { normalizeSkillSearch, skillSearchMatches } from "../lib/skillSearch";
+import { countHiddenSelected, hiddenSelectionTexts } from "../lib/selectionVisibility";
+import { buildSkillRows, renderedSkillIds, type SkillListRow } from "../lib/skillRows";
+import { FilterMenu } from "../components/FilterMenu";
+import { filtersOf, useSessionState } from "../hooks/useSessionState";
+import { TagFilterPills } from "../components/TagFilterPills";
+import { deployMissing, isDeployedTo } from "../lib/deployMissing";
 import {
   buildSourceGroups,
   getSkillSourceInfo,
-  type SkillSourceGroup,
 } from "../lib/skillSource";
 import {
   DndContext,
@@ -90,6 +105,14 @@ interface SortableSkillItemProps {
   children: (dragHandle: React.ReactNode) => React.ReactNode;
 }
 
+const canRefresh = (skill: ManagedSkill) =>
+  skill.source_type === "git" ||
+  skill.source_type === "skillssh" ||
+  ((skill.source_type === "local" || skill.source_type === "import") && !!skill.source_ref);
+
+const hasUpdate = (skill: ManagedSkill) =>
+  skill.update_status === "update_available" && canRefresh(skill);
+
 function SortableSkillItem({
   id,
   disabled,
@@ -117,6 +140,7 @@ function SortableSkillItem({
   const handle = !disabled ? (
     <div
       ref={setActivatorNodeRef}
+      {...attributes}
       {...listeners}
       onClick={(e) => e.stopPropagation()}
       title={handleTitle}
@@ -130,7 +154,7 @@ function SortableSkillItem({
   ) : null;
 
   return (
-    <div ref={setNodeRef} style={style} {...attributes} className={cn("h-full", className)}>
+    <div ref={setNodeRef} style={style} className={cn("h-full", className)}>
       {children(handle)}
     </div>
   );
@@ -144,20 +168,12 @@ function centralDirName(skill: ManagedSkill) {
   return skill.central_path.split(/[\\/]/).filter(Boolean).pop() || skill.name;
 }
 
-/**
- * One row of the list: either a source header or a skill. Keeping them in one
- * array lets the grouped and ungrouped views share the same render path.
- */
-type SkillListRow =
-  | { kind: "group"; group: SkillSourceGroup; expanded: boolean }
-  | { kind: "skill"; skill: ManagedSkill };
-
-export function MySkills() {
+/** The library, or with `preset` the page to edit that preset. */
+export function MySkills({ preset: viewedPreset = null }: { preset?: Preset | null }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const {
-    viewedPreset,
-    activePreset,
+    presets,
     tools,
     managedSkills: skills,
     refreshPresets,
@@ -168,6 +184,8 @@ export function MySkills() {
     closeSkillDetail,
     projects,
     refreshProjects,
+    heldBack,
+    setHeldBack,
   } = useApp();
   const [viewMode, setViewMode, groupBySource, setGroupBySource] = useSkillViewMode();
   // Grouping is a view preference, so it persists; which groups are open is
@@ -177,20 +195,34 @@ export function MySkills() {
   // keeps its default: a group of one starts open, since collapsing it by
   // default would hide the only skill it holds without saving a row.
   const [groupOpen, setGroupOpen] = useState<Record<string, boolean>>({});
-  const [sourceSelection, setSourceSelection] = useState<Set<string>>(new Set());
-  const [sourceMenuOpen, setSourceMenuOpen] = useState(false);
-  const [filterMode, setFilterMode] = useState<"all" | "enabled" | "available">("all");
+  // What the page is searched and filtered by comes back with the user, each
+  // preset's page and the library for themselves.
+  const page = filtersOf(viewedPreset?.id);
+  const [sourceSelection, setSourceSelection] = useSessionState<Set<string>>(`${page}sources`, new Set());
+  const [filterMode, setFilterMode] = useSessionState<"all" | "enabled" | "available">(`${page}mode`, "all");
   // Which channel (`source_type`) a skill came through — git, skills.sh, a
   // site, a local install, an import. Distinct from the Source grouping below.
-  const [channelFilters, setChannelFilters] = useState<Set<string>>(new Set());
-  const [tagFilters, setTagFilters] = useState<Set<string>>(new Set());
+  const [channelFilters, setChannelFilters] = useSessionState<Set<string>>(`${page}channels`, new Set());
+  const [updatesOnly, setUpdatesOnly] = useSessionState(`${page}updates`, false);
+  /** The update the user has been asked to confirm, and what it would remove. */
+  const [pendingRemoval, setPendingRemoval] = useState<{
+    skill: ManagedSkill;
+    removals: api.PendingRemoval[];
+    approval: string | null;
+    /** Set when the pending replacement is a relink, so confirming re-uses the
+     *  directory the user already chose instead of asking for it again. */
+    relinkSource?: string;
+  } | null>(null);
+  const pendingRemovalOverwrites =
+    pendingRemoval?.removals.some((r) => r.kind === "overwritten") ?? false;
+  const [tagFilters, setTagFilters] = useSessionState<Set<string>>(`${page}tags`, new Set());
   const [allTags, setAllTags] = useState<string[]>([]);
   // Tag management from the filter bar (#233): right-click a tag pill to
   // rename (dialog) or delete (confirm). Left-click stays "filter only".
   const [tagMenu, setTagMenu] = useState<{ tag: string; x: number; y: number } | null>(null);
   const [tagToRename, setTagToRename] = useState<string | null>(null);
   const [tagToDelete, setTagToDelete] = useState<string | null>(null);
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useSessionState(`${page}search`, "");
   const [deletingIds, setDeletingIds] = useState<Set<string>>(new Set());
   const refreshAfterDeleteRef = useRef<number | null>(null);
   const [batchDeleteConfirm, setBatchDeleteConfirm] = useState(false);
@@ -202,25 +234,25 @@ export function MySkills() {
   const [checkingSkillId, setCheckingSkillId] = useState<string | null>(null);
   const [updatingSkillId, setUpdatingSkillId] = useState<string | null>(null);
   const [batchUpdating, setBatchUpdating] = useState(false);
-  const [toolToggles, setToolToggles] = useState<SkillToolToggle[] | null>(null);
-  const [togglingToolKey, setTogglingToolKey] = useState<string | null>(null);
   const [togglingTarget, setTogglingTarget] = useState<{ skillId: string; tool: string } | null>(null);
+  const { attempt: attemptRemoval, dialog: removalDialog } = useGuardedRemoval();
   const [gitStatus, setGitStatus] = useState<GitBackupStatus | null>(null);
   const [gitRemoteConfig, setGitRemoteConfig] = useState("");
   const [tagEditSkillId, setTagEditSkillId] = useState<string | null>(null);
-  const [noteEditSkillId, setNoteEditSkillId] = useState<string | null>(null);
-  const [noteDraft, setNoteDraft] = useState("");
-  const [noteSaving, setNoteSaving] = useState(false);
   const [menuSkillId, setMenuSkillId] = useState<string | null>(null);
+  const [agentsMenuSkillId, setAgentsMenuSkillId] = useState<string | null>(null);
   const [skillToDelete, setSkillToDelete] = useState<ManagedSkill | null>(null);
   const [tagInput, setTagInput] = useState("");
-  const tagInputRef = useRef<HTMLInputElement>(null);
+  const [noteEditSkillId, setNoteEditSkillId] = useState<string | null>(null);
+  const [noteInput, setNoteInput] = useState("");
 
   const [presetSkillOrder, setPresetSkillOrder] = useState<string[]>([]);
+  // The order on screen when a switch was first used. Cards keep it, so that
+  // they do not jump away from under the pointer; dragging or leaving the page
+  // drops it.
+  const [heldOrder, setHeldOrder] = useState<string[] | null>(null);
 
-  const viewedPresetName = viewedPreset?.name || t("mySkills.currentPresetFallback");
-
-  // Fetch sort order whenever active preset changes
+  // Fetch sort order whenever the preset changes
   useEffect(() => {
     if (!viewedPreset) {
       setPresetSkillOrder([]);
@@ -251,19 +283,22 @@ export function MySkills() {
     refreshAllTags();
   }, [skills]);
 
-  // Prune tag filters whose pill disappeared (e.g. its last skill was deleted),
+  // Prune filters whose control disappeared (e.g. its last skill was deleted),
   // otherwise a stale filter silently hides everything. An empty skill list
-  // says nothing about which tags are valid, so wait for one before pruning.
+  // says nothing about which are valid, so wait for one before pruning.
   // A tag still carried by a loaded skill counts as available even when it is
   // missing from `allTags`: that list is refetched asynchronously and lags
   // `skills`, and in that window a rename would otherwise drop the filter that
   // `replaceTagInFilters` just moved onto the new name.
   useEffect(() => {
     if (skills.length === 0) return;
-    const hasUntagged = skills.some((skill) => skill.tags.length === 0);
     const available = [...allTags, ...skills.flatMap((skill) => skill.tags)];
+    // Without any tag there is no tag row to show "untagged" on.
+    const hasUntagged = available.length > 0 && skills.some((skill) => skill.tags.length === 0);
     setTagFilters((prev) => pruneStaleTagFilters(prev, available, hasUntagged));
-  }, [allTags, skills]);
+    setChannelFilters((prev) => keepAvailable(prev, skills.map((skill) => skill.source_type)));
+    setSourceSelection((prev) => keepAvailable(prev, skills.map((skill) => getSkillSourceInfo(skill).key)));
+  }, [allTags, skills, setTagFilters, setChannelFilters, setSourceSelection]);
 
   // Close the tag context menu on Escape (click-outside is handled by its backdrop).
   useEffect(() => {
@@ -282,18 +317,28 @@ export function MySkills() {
     return next;
   };
 
+  // Whether the untagged pill has anything to filter: an empty pill would lie.
+  const hasUntaggedSkill = useMemo(() => skills.some((s) => s.tags.length === 0), [skills]);
+
+  // One definition of "a search is in progress": the same normalization that
+  // decides which skills match, so a query of `-` or `_` cannot open every
+  // Source while filtering nothing.
+  const normalizedQuery = normalizeSkillSearch(search);
+
   // A filter can outlive the control that set it (the tag row hides itself once
   // no tag is left), so the empty state carries the way out. `filterMode` is
   // reset too — its control never hides, but a button labelled "clear filters"
   // that leaves one of them on is a lie.
   const hasActiveFilters =
-    search.trim() !== "" ||
+    normalizedQuery !== "" ||
+    updatesOnly ||
     channelFilters.size > 0 ||
     tagFilters.size > 0 ||
     sourceSelection.size > 0 ||
     filterMode !== "all";
   const clearFilters = () => {
     setSearch("");
+    setUpdatesOnly(false);
     setChannelFilters(new Set());
     setTagFilters(new Set());
     setSourceSelection(new Set());
@@ -319,17 +364,38 @@ export function MySkills() {
     return displayNames;
   }, [skills]);
 
-  const { filtered, sourceCandidates, preSelectionSourceGroups } = useMemo(() => {
-    const query = normalizeSkillSearch(search);
+  // The preset's own skills first, in the preset's order; then the rest by name.
+  const presetOrder = useMemo(() => {
+    if (!viewedPreset) return [];
+    const position = new Map(presetSkillOrder.map((id, index) => [id, index]));
+    const positionOf = (skill: ManagedSkill) => position.get(skill.id) ?? position.size;
+    const outside = (skill: ManagedSkill) => (skill.preset_ids.includes(viewedPreset.id) ? 0 : 1);
+    return [...skills]
+      .sort((a, b) =>
+        outside(a) - outside(b) ||
+        positionOf(a) - positionOf(b) ||
+        a.name.localeCompare(b.name))
+      .map((skill) => skill.id);
+  }, [skills, viewedPreset, presetSkillOrder]);
+  // What the page shows: the held order, then skills that arrived since.
+  const pageOrder = useMemo(
+    () => (heldOrder ? [...new Set([...heldOrder, ...presetOrder])] : presetOrder),
+    [heldOrder, presetOrder]
+  );
+
+  const { filtered, preSelectionSourceGroups } = useMemo(() => {
     const result = skills.filter((skill) => {
       const displayName = skillDisplayNames.get(skill.id) || skill.name;
-      const matchesSearch = skillSearchMatches(query, [
+      const matchesSearch = skillSearchMatches(normalizedQuery, [
         skill.name,
         displayName,
         centralDirName(skill),
         skill.description,
+        skill.note,
       ]);
       if (!matchesSearch) return false;
+
+      if (updatesOnly && !hasUpdate(skill)) return false;
 
       if (channelFilters.size > 0 && !channelFilters.has(skill.source_type)) return false;
 
@@ -348,39 +414,25 @@ export function MySkills() {
       return true;
     });
 
-    // Always sort enabled skills first; within enabled group, use custom sort order
     if (viewedPreset) {
-      result.sort((a, b) => {
-        const aEnabled = a.preset_ids.includes(viewedPreset.id) ? 0 : 1;
-        const bEnabled = b.preset_ids.includes(viewedPreset.id) ? 0 : 1;
-        if (aEnabled !== bEnabled) return aEnabled - bEnabled;
-        // Within same group, use preset sort order
-        const aOrder = presetSkillOrder.indexOf(a.id);
-        const bOrder = presetSkillOrder.indexOf(b.id);
-        if (aOrder !== -1 && bOrder !== -1) return aOrder - bOrder;
-        if (aOrder !== -1) return -1;
-        if (bOrder !== -1) return 1;
-        return a.name.localeCompare(b.name);
-      });
+      const rank = new Map(pageOrder.map((id, index) => [id, index]));
+      const rankOf = (skill: ManagedSkill) => rank.get(skill.id) ?? rank.size;
+      result.sort((a, b) => rankOf(a) - rankOf(b));
     }
 
-    // Candidates, and the grouping to reuse below, come from the result
-    // *before* the source selection is applied. Otherwise picking a source
-    // would remove the others from the menu the user needs in order to switch
-    // sources.
+    // The grouping to reuse below comes from the result *before* the source
+    // selection is applied.
     const groups = buildSourceGroups(result);
-    const candidates = groups.map(({ key, label, count }) => ({ key, label, count }));
 
     if (sourceSelection.size === 0) {
-      return { filtered: result, sourceCandidates: candidates, preSelectionSourceGroups: groups };
+      return { filtered: result, preSelectionSourceGroups: groups };
     }
 
     return {
       filtered: result.filter((skill) => sourceSelection.has(getSkillSourceInfo(skill).key)),
-      sourceCandidates: candidates,
       preSelectionSourceGroups: groups,
     };
-  }, [skills, skillDisplayNames, search, channelFilters, tagFilters, sourceSelection, filterMode, viewedPreset, presetSkillOrder]);
+  }, [skills, skillDisplayNames, normalizedQuery, updatesOnly, channelFilters, tagFilters, sourceSelection, filterMode, viewedPreset, pageOrder]);
 
   // Without a source selection the groups from above already describe
   // `filtered`; only a narrowing selection forces a rebuild. That rebuild must
@@ -397,26 +449,35 @@ export function MySkills() {
     });
   }, [groupBySource, sourceSelection.size, preSelectionSourceGroups, filtered]);
 
-  // A group opens on click, and stays open while the user is searching: a query
-  // that matched something inside a collapsed group would otherwise look like
-  // no match at all.
-  const searching = search.trim() !== "";
-  const sourceRows = useMemo<SkillListRow[]>(() => {
-    if (!sourceGroups) {
-      return filtered.map((skill) => ({ kind: "skill", skill }) as SkillListRow);
-    }
-    const rows: SkillListRow[] = [];
-    for (const group of sourceGroups) {
-      // Every source gets a header, including one that holds a single skill, so
-      // the grouped view reads the same way whatever the group's size.
-      const expanded = searching || (groupOpen[group.key] ?? group.skills.length === 1);
-      rows.push({ kind: "group", group, expanded });
-      if (expanded) {
-        for (const skill of group.skills) rows.push({ kind: "skill", skill });
-      }
-    }
-    return rows;
-  }, [filtered, sourceGroups, groupOpen, searching]);
+  // A search forces every Source open: a query that matched something inside a
+  // collapsed group would otherwise look like no match at all.
+  const searching = normalizedQuery !== "";
+  const sourceRows = useMemo<SkillListRow[]>(
+    () =>
+      buildSkillRows({
+        groups: sourceGroups,
+        skills: filtered,
+        openBySource: groupOpen,
+        searching,
+      }),
+    [sourceGroups, filtered, groupOpen, searching]
+  );
+
+  const pagePresetId = viewedPreset?.id ?? null;
+  const heldBackSkills = (heldBack.presetId === pagePresetId ? heldBack.ids : []).flatMap((id) => {
+    const skill = skills.find((s) => s.id === id);
+    return skill ? [{ id, name: skillDisplayNames.get(id) || skill.name }] : [];
+  });
+
+  const [presetToAdd, setPresetToAdd] = useState<Preset | null>(null);
+  const refreshDeployments = useCallback(async () => {
+    await Promise.all([refreshManagedSkills(), refreshTools()]);
+  }, [refreshManagedSkills, refreshTools]);
+  const {
+    add: addPreset,
+    addingId: addingPresetId,
+    dialog: presetBlockedDialog,
+  } = usePresetAdd(refreshDeployments, viewedPreset?.id ?? "");
 
   const {
     isMultiSelect, setIsMultiSelect,
@@ -436,14 +497,30 @@ export function MySkills() {
     isItemActive: (s) => viewedPreset ? s.preset_ids.includes(viewedPreset.id) : true,
     filterSignal: JSON.stringify([
       search,
+      updatesOnly,
       [...channelFilters].sort(),
       [...tagFilters].sort(),
       [...sourceSelection].sort(),
       filterMode,
       viewedPreset?.id ?? null,
     ]),
-    escapeEnabled: !batchTagDialogOpen && !batchSyncDialogOpen && !batchDeleteConfirm,
+    escapeEnabled:
+      !batchTagDialogOpen && !batchSyncDialogOpen && !batchDeleteConfirm &&
+      heldBackSkills.length === 0 && !pendingRemoval && !presetToAdd && !presetBlockedDialog,
   });
+
+  // Selected skills with no row on screen: the skills of a Source collapsed
+  // after they were picked, the ones select-all swept up while collapsed, and
+  // ones a filter no longer matches since they were picked (removing a tag the
+  // tag filter is on, say). Bulk actions run on the selection, not on the
+  // rendered rows, so this is the gap between what the user selected and what
+  // they can count.
+  const hiddenSelectedCount = useMemo(
+    () =>
+      isMultiSelect ? countHiddenSelected(selectedIds, renderedSkillIds(sourceRows)) : 0,
+    [isMultiSelect, sourceRows, selectedIds]
+  );
+  const hiddenTexts = hiddenSelectionTexts(t, selectedIds.size, hiddenSelectedCount);
 
   const selectedSkill = useMemo(
     () => skills.find((skill) => skill.id === detailSkillId) || null,
@@ -460,27 +537,30 @@ export function MySkills() {
       const { active, over } = event;
       if (!over || active.id === over.id || !viewedPreset) return;
 
-      // Only reorder enabled skills (they are always at the front)
-      const enabledSkills = filtered.filter((s) => s.preset_ids.includes(viewedPreset.id));
-      const oldIndex = enabledSkills.findIndex((s) => s.id === active.id);
-      const newIndex = enabledSkills.findIndex((s) => s.id === over.id);
-      if (oldIndex === -1 || newIndex === -1) return;
-
-      const reordered = [...enabledSkills];
-      const [moved] = reordered.splice(oldIndex, 1);
-      reordered.splice(newIndex, 0, moved);
+      // Move within the whole page's order, also when a filter hides part of
+      // it, then keep the preset's own skills: only those have an order.
+      const inPreset = new Set(
+        skills.filter((s) => s.preset_ids.includes(viewedPreset.id)).map((s) => s.id)
+      );
+      const moving = [...pageOrder];
+      const oldIndex = moving.indexOf(String(active.id));
+      const newIndex = moving.indexOf(String(over.id));
+      if (oldIndex === -1 || newIndex === -1 || !inPreset.has(String(active.id))) return;
+      moving.splice(newIndex, 0, ...moving.splice(oldIndex, 1));
+      const reordered = moving.filter((id) => inPreset.has(id));
 
       // Optimistic update
-      setPresetSkillOrder(reordered.map((s) => s.id));
+      setPresetSkillOrder(reordered);
+      setHeldOrder(null);
 
       try {
-        await api.reorderPresetSkills(viewedPreset.id, reordered.map((s) => s.id));
+        await api.reorderPresetSkills(viewedPreset.id, reordered);
       } catch {
         // Revert on failure
         await api.getPresetSkillOrder(viewedPreset.id).then(setPresetSkillOrder).catch(() => {});
       }
     },
-    [filtered, viewedPreset]
+    [skills, viewedPreset, pageOrder]
   );
 
   // Grouped order is source order, not the preset's order, so dragging would
@@ -545,54 +625,6 @@ export function MySkills() {
     return () => window.clearTimeout(timer);
   }, [skills, refreshGitStatusLocal]);
 
-  useEffect(() => {
-    let cancelled = false;
-    const loadToggles = async () => {
-      if (!selectedSkill || !viewedPreset) {
-        setToolToggles(null);
-        return;
-      }
-      if (!selectedSkill.preset_ids.includes(viewedPreset.id)) {
-        setToolToggles(null);
-        return;
-      }
-      try {
-        const toggles = await api.getSkillToolToggles(selectedSkill.id, viewedPreset.id);
-        if (!cancelled) setToolToggles(toggles);
-      } catch {
-        if (!cancelled) setToolToggles(null);
-      }
-    };
-    loadToggles();
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedSkill, viewedPreset]);
-
-  const handleToggleSkillTool = async (toolKey: string, enabled: boolean) => {
-    if (!selectedSkill || !viewedPreset) return;
-    setTogglingToolKey(toolKey);
-    try {
-      await api.setSkillToolToggle(selectedSkill.id, viewedPreset.id, toolKey, enabled);
-      const displayName = getToolDisplayName(toolKey, tools);
-      toast.success(
-        enabled
-          ? t("mySkills.agentToggleEnabled", { agent: displayName })
-          : t("mySkills.agentToggleDisabled", { agent: displayName })
-      );
-      const [, toggles] = await Promise.all([
-        refreshManagedSkills(),
-        api.getSkillToolToggles(selectedSkill.id, viewedPreset.id),
-      ]);
-      setToolToggles(toggles);
-    } catch (error: unknown) {
-      toast.error(getErrorMessage(error, t("common.error")));
-      await refreshManagedSkills();
-    } finally {
-      setTogglingToolKey(null);
-    }
-  };
-
   const handleToggleSkillTarget = useCallback(
     async (skill: ManagedSkill, toolKey: string, enabled: boolean) => {
       if (togglingTarget) return;
@@ -602,11 +634,17 @@ export function MySkills() {
         if (enabled) {
           await api.syncSkillToTool(skill.id, toolKey);
           toast.success(t("mySkills.targetInstalled", { name: skill.name, agent: displayName }));
+          await refreshManagedSkills();
         } else {
-          await api.unsyncSkillFromTool(skill.id, toolKey);
-          toast.success(t("mySkills.targetUninstalled", { name: skill.name, agent: displayName }));
+          await attemptRemoval(
+            (force) => api.unsyncSkillFromTool(skill.id, toolKey, force, readersOf(toolKey, tools)),
+            async () => {
+              toast.success(t("mySkills.targetUninstalled", { name: skill.name, agent: displayName }));
+              await refreshManagedSkills();
+            },
+            alsoReadBy([toolKey], tools)
+          );
         }
-        await refreshManagedSkills();
       } catch (error: unknown) {
         toast.error(getErrorMessage(error, t("common.error")));
         await refreshManagedSkills();
@@ -614,7 +652,7 @@ export function MySkills() {
         setTogglingTarget(null);
       }
     },
-    [togglingTarget, tools, t, refreshManagedSkills]
+    [togglingTarget, tools, t, refreshManagedSkills, attemptRemoval]
   );
 
   const scheduleRefreshAfterDelete = useCallback(() => {
@@ -635,6 +673,14 @@ export function MySkills() {
     };
   }, []);
 
+  const warnCopiesLeftByDelete = useCallback(
+    (paths: string[]) => {
+      if (paths.length === 0) return;
+      toast.warning(t("mySkills.keptCopiesOnDelete", { paths: paths.slice(0, 3).join("、") }));
+    },
+    [t]
+  );
+
   const handleDeleteSkill = useCallback(
     (skill: ManagedSkill) => {
       setDeletingIds((prev) => {
@@ -645,9 +691,10 @@ export function MySkills() {
       });
       void (async () => {
         try {
-          await api.deleteManagedSkill(skill.id);
+          const result = await api.deleteManagedSkill(skill.id);
           if (selectedSkill?.id === skill.id) closeSkillDetail();
           toast.success(`${skill.name} ${t("mySkills.deleted")}`);
+          warnCopiesLeftByDelete(result.kept_copies);
         } catch (error: unknown) {
           toast.error(getErrorMessage(error, t("common.error")));
         } finally {
@@ -661,7 +708,7 @@ export function MySkills() {
         }
       })();
     },
-    [selectedSkill, closeSkillDetail, t, scheduleRefreshAfterDelete]
+    [selectedSkill, closeSkillDetail, t, scheduleRefreshAfterDelete, warnCopiesLeftByDelete]
   );
 
   const handleBatchDelete = async () => {
@@ -677,6 +724,7 @@ export function MySkills() {
       if (result.failed.length > 0) {
         toast.error(t("mySkills.batchDeleteFailed", { count: result.failed.length }));
       }
+      warnCopiesLeftByDelete(result.kept_copies);
     } catch (error: unknown) {
       toast.error(getErrorMessage(error, t("common.error")));
     } finally {
@@ -753,50 +801,33 @@ export function MySkills() {
   };
 
   const handleBatchSyncAgents = async (agentKeys: string[]) => {
-    const selectedSkillsList = skills.filter((s) => selectedIds.has(s.id));
-    let synced = 0;
-    let failed = 0;
-    for (const skill of selectedSkillsList) {
-      for (const agentKey of agentKeys) {
-        if (skill.targets.some((target) => target.tool === agentKey)) continue;
-        try {
-          await api.syncSkillToTool(skill.id, agentKey);
-          synced++;
-        } catch {
-          failed++;
-        }
-      }
-    }
-    if (synced > 0) {
-      toast.success(t("mySkills.batchSynced", { count: synced }));
-    }
-    if (failed > 0) {
-      toast.error(t("mySkills.batchSyncFailed", { count: failed }));
-    }
+    await deployMissing(
+      skills.filter((s) => selectedIds.has(s.id)),
+      tools.filter((tool) => agentKeys.includes(tool.key)),
+      t
+    );
     await Promise.all([refreshManagedSkills(), refreshTools()]);
   };
 
-  const handleBatchRefresh = async () => {
-    const refreshableSkills = skills.filter((skill) => selectedIds.has(skill.id) && canRefresh(skill));
-    if (refreshableSkills.length === 0) return;
+  const runBatchUpdate = async (targets: ManagedSkill[]) => {
+    if (targets.length === 0) return;
 
     setBatchUpdating(true);
     try {
-      const result = await api.batchUpdateSkills(refreshableSkills.map((skill) => skill.id));
+      const result = await api.batchUpdateSkills(targets.map((skill) => skill.id));
       if (result.refreshed > 0) {
         toast.success(t("mySkills.batchUpdated", { count: result.refreshed }));
+      }
+      if (result.source_gone.length > 0) {
+        toast.info(t("mySkills.batchSourceGone", { count: result.source_gone.length }));
       }
       if (result.unchanged > 0) {
         toast.info(t("mySkills.batchAlreadyUpToDate", { count: result.unchanged }));
       }
-      if (result.held_back.length > 0) {
-        toast.warning(
-          t("mySkills.batchHeldBack", {
-            count: result.held_back.length,
-            names: result.held_back.slice(0, 3).join("、"),
-          })
-        );
+      if (result.held_back_ids.length > 0) {
+        setHeldBack({ ids: result.held_back_ids, presetId: pagePresetId });
       }
+      warnKeptCopies(t, result.kept_copies);
       if (result.failed.length > 0) {
         toast.error(t("mySkills.batchUpdateFailed", { count: result.failed.length }));
       }
@@ -808,53 +839,15 @@ export function MySkills() {
     }
   };
 
-  /** The update the user has been asked to confirm, and what it would remove. */
-  const [pendingRemoval, setPendingRemoval] = useState<{
-    skill: ManagedSkill;
-    removals: api.PendingRemoval[];
-    approval: string | null;
-    /** Set when the pending replacement is a relink, so confirming re-uses the
-     *  directory the user already chose instead of asking for it again. */
-    relinkSource?: string;
-  } | null>(null);
+  const handleBatchRefresh = () =>
+    runBatchUpdate(skills.filter((skill) => selectedIds.has(skill.id) && canRefresh(skill)));
 
-  const handleUpdateAvailableSkills = async () => {
-    const updatableSkills = skills.filter(
-      (skill) => skill.update_status === "update_available" && canRefresh(skill)
-    );
-    if (updatableSkills.length === 0) return;
-
-    setBatchUpdating(true);
-    try {
-      const result = await api.batchUpdateSkills(updatableSkills.map((skill) => skill.id));
-      if (result.refreshed > 0) {
-        toast.success(t("mySkills.batchUpdated", { count: result.refreshed }));
-      }
-      if (result.unchanged > 0) {
-        toast.info(t("mySkills.batchAlreadyUpToDate", { count: result.unchanged }));
-      }
-      if (result.held_back.length > 0) {
-        toast.warning(
-          t("mySkills.batchHeldBack", {
-            count: result.held_back.length,
-            names: result.held_back.slice(0, 3).join("、"),
-          })
-        );
-      }
-      if (result.failed.length > 0) {
-        toast.error(t("mySkills.batchUpdateFailed", { count: result.failed.length }));
-      }
-    } catch (error: unknown) {
-      toast.error(getErrorMessage(error, t("common.error")));
-    } finally {
-      await refreshManagedSkills();
-      setBatchUpdating(false);
-    }
-  };
+  const handleUpdateAvailableSkills = () => runBatchUpdate(skills.filter(hasUpdate));
 
   const handleTogglePreset = async (skill: ManagedSkill) => {
     if (!viewedPreset) return;
     const enabledInPreset = skill.preset_ids.includes(viewedPreset.id);
+    setHeldOrder((held) => held ?? presetOrder);
     if (enabledInPreset) {
       await api.removeSkillFromPreset(skill.id, viewedPreset.id);
       toast.success(`${skill.name} ${t("mySkills.disabledInPreset")}`);
@@ -878,6 +871,9 @@ export function MySkills() {
     }
   };
 
+  // CN: the LLM writes a short Chinese note for every skill without one, in
+  // the library and in every enabled agent's folder. Notes the user wrote are
+  // left alone.
   const handleGenerateNotes = async () => {
     setGeneratingNotes(true);
     try {
@@ -926,6 +922,7 @@ export function MySkills() {
           return;
         }
         toast.success(t("mySkills.updateActions.reimported"));
+        warnKeptCopies(t, result.kept_copies.length > 0 ? [skill.name] : []);
       } else {
         const result = await api.updateSkill(skill.id, approvedRemovals);
         // Nothing was changed: the update would have taken away files the new
@@ -938,12 +935,16 @@ export function MySkills() {
           });
           return;
         }
-        if (result.content_changed) {
+        if (result.skill.update_status === "source_gone") {
+          toast.info(t("mySkills.updateStatus.sourceGone"));
+        } else if (result.content_changed) {
           toast.success(t("mySkills.updateActions.updated"));
         } else {
           toast.info(t("mySkills.updateActions.alreadyUpToDate"));
         }
+        warnKeptCopies(t, result.kept_copies.length > 0 ? [skill.name] : []);
       }
+      setHeldBack((held) => ({ ...held, ids: held.ids.filter((id) => id !== skill.id) }));
       await refreshManagedSkills();
     } catch (error: unknown) {
       toast.error(getErrorMessage(error, t("common.error")));
@@ -979,6 +980,7 @@ export function MySkills() {
         return;
       }
       toast.success(t("mySkills.updateActions.relinked"));
+      warnKeptCopies(t, result.kept_copies.length > 0 ? [skill.name] : []);
       await refreshManagedSkills();
     } catch (error: unknown) {
       toast.error(getErrorMessage(error, t("common.error")));
@@ -1002,17 +1004,34 @@ export function MySkills() {
     }
   };
 
-  const handleAddTag = async (skill: ManagedSkill, inputValue?: string) => {
+  /** Resolves true when the tag was added. */
+  const handleAddTag = async (skill: ManagedSkill, inputValue?: string): Promise<boolean> => {
     const trimmed = (inputValue ?? tagInput).trim();
     if (!trimmed || skill.tags.includes(trimmed)) {
       setTagInput("");
-      return;
+      return false;
     }
     try {
       await api.setSkillTags(skill.id, [...skill.tags, trimmed]);
       toast.success(t("mySkills.tags.tagAdded"));
       setTagEditSkillId(null);
       setTagInput("");
+      await refreshManagedSkills();
+      return true;
+    } catch (error: unknown) {
+      toast.error(getErrorMessage(error, t("common.error")));
+      return false;
+    }
+  };
+
+  /** Persist the local note. Note lives only in skill_notes, never in SKILL.md. */
+  const handleSaveNote = async (skill: ManagedSkill, rawValue: string) => {
+    const value = rawValue.trim();
+    setNoteEditSkillId(null);
+    setNoteInput("");
+    if (value === (skill.note ?? "")) return;
+    try {
+      await api.setSkillNote(skill.id, value);
       await refreshManagedSkills();
     } catch (error: unknown) {
       toast.error(getErrorMessage(error, t("common.error")));
@@ -1026,26 +1045,6 @@ export function MySkills() {
       await refreshManagedSkills();
     } catch (error: unknown) {
       toast.error(getErrorMessage(error, t("common.error")));
-    }
-  };
-
-  // Inline card-note edit: Enter or blur commits (when changed), Esc cancels.
-  const handleSaveCardNote = async (skill: ManagedSkill) => {
-    if (noteEditSkillId !== skill.id) return;
-    const trimmed = noteDraft.trim();
-    if (trimmed === (skill.notes ?? "").trim()) {
-      setNoteEditSkillId(null);
-      return;
-    }
-    setNoteSaving(true);
-    try {
-      await api.setSkillNotes(skill.id, trimmed);
-      setNoteEditSkillId(null);
-      await refreshManagedSkills();
-    } catch (error: unknown) {
-      toast.error(getErrorMessage(error, t("common.error")));
-    } finally {
-      setNoteSaving(false);
     }
   };
 
@@ -1089,15 +1088,6 @@ export function MySkills() {
     } catch (error: unknown) {
       toast.error(getErrorMessage(error, t("common.error")));
     }
-  };
-
-  const getTagOptions = (skill: ManagedSkill, keyword: string) => {
-    const needle = keyword.trim().toLowerCase();
-    return allTags.filter((tag) => {
-      if (skill.tags.includes(tag)) return false;
-      if (!needle) return true;
-      return tag.toLowerCase().includes(needle);
-    });
   };
 
   type GitToolbarMode =
@@ -1183,17 +1173,12 @@ export function MySkills() {
     }
   };
 
-  const canRefresh = (skill: ManagedSkill) =>
-    skill.source_type === "git" ||
-    skill.source_type === "skillssh" ||
-    ((skill.source_type === "local" || skill.source_type === "import") && !!skill.source_ref);
-
   const anyRefreshableSelected = useMemo(
     () => skills.some((skill) => selectedIds.has(skill.id) && canRefresh(skill)),
     [skills, selectedIds]
   );
   const availableUpdateCount = useMemo(
-    () => skills.filter((skill) => skill.update_status === "update_available" && canRefresh(skill)).length,
+    () => skills.filter(hasUpdate).length,
     [skills]
   );
   const refreshableSelectedCount = useMemo(
@@ -1213,6 +1198,15 @@ export function MySkills() {
     });
   }, [skills, selectedIds, viewedPreset, anyDisabled]);
 
+  const agentsOf = (skill: ManagedSkill): AgentDot[] =>
+    tools
+      .filter((tool) => tool.installed && tool.enabled)
+      .map((tool) => ({
+        key: tool.key,
+        displayName: tool.display_name,
+        deployed: isDeployedTo(skill, tool.key),
+      }));
+
   const sourceTypeLabel = (skill: ManagedSkill) =>
     skill.source_type === "skillssh" ? "skills.sh" : skill.source_type;
 
@@ -1221,11 +1215,67 @@ export function MySkills() {
       ? t("mySkills.updateActions.reimport")
       : t("mySkills.updateActions.update");
 
+  // The "…" menu of a grid card, a list row and the detail sheet: one list so
+  // the three cannot drift apart.
+  const skillMenuActions = (skill: ManagedSkill): CardAction[] => [
+    {
+      key: "check",
+      label: t("mySkills.updateActions.check"),
+      icon: <RefreshCw className={cn("h-3.5 w-3.5", checkingSkillId === skill.id && "animate-spin")} />,
+      disabled: checkingSkillId === skill.id,
+      onSelect: () => handleCheckUpdate(skill),
+    },
+    ...(canRefresh(skill)
+      ? [{
+          key: "refresh",
+          label: refreshLabel(skill),
+          icon: <RotateCcw className={cn("h-3.5 w-3.5", updatingSkillId === skill.id && "animate-spin")} />,
+          disabled: updatingSkillId === skill.id,
+          onSelect: () => handleRefreshSkill(skill),
+        }]
+      : []),
+    {
+      key: "delete",
+      label: t("common.delete"),
+      icon: <Trash2 className="h-3.5 w-3.5" />,
+      danger: true,
+      onSelect: () => setSkillToDelete(skill),
+    },
+  ];
+
+  /** For the menu of a card or a row; the detail sheet has a field for it. */
+  const noteAction = (skill: ManagedSkill): CardAction => ({
+    key: "note",
+    label: skill.note ? t("mySkills.editNote") : t("mySkills.notePlaceholder"),
+    icon: <Pencil className="h-3.5 w-3.5" />,
+    onSelect: () => { setNoteEditSkillId(skill.id); setNoteInput(skill.note ?? ""); },
+  });
+
+  const noteEditor = (skill: ManagedSkill, className?: string) => (
+    <SkillNoteEditor
+      className={className}
+      note={skill.note ?? ""}
+      placeholder={t("mySkills.notePlaceholder")}
+      editing={noteEditSkillId === skill.id}
+      value={noteInput}
+      onValueChange={setNoteInput}
+      onStartEditing={() => { setNoteEditSkillId(skill.id); setNoteInput(skill.note ?? ""); }}
+      onStopEditing={() => { setNoteEditSkillId(null); setNoteInput(""); }}
+      onCommit={(value) => { void handleSaveNote(skill, value); }}
+    />
+  );
+
   const statusBadge = (skill: ManagedSkill) => {
     if (skill.update_status === "update_available") {
       return {
-        label: "Update",
+        label: t("mySkills.updateStatus.available"),
         className: "bg-amber-500/12 text-amber-600 dark:text-amber-400",
+      };
+    }
+    if (skill.update_status === "source_gone") {
+      return {
+        label: t("mySkills.updateStatus.sourceGone"),
+        className: "bg-surface-active text-muted",
       };
     }
     if (skill.update_status === "source_missing") {
@@ -1243,99 +1293,184 @@ export function MySkills() {
     return null;
   };
 
+  // While selecting, a click anywhere on the card selects it, so the pill keeps
+  // its place but only tells.
+  const updatePill = (skill: ManagedSkill) => {
+    const look = "inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-400";
+    if (isMultiSelect) {
+      return <span className={look}>{t("mySkills.updateStatus.available")}</span>;
+    }
+    return (
+      <button
+        onClick={(e) => { e.stopPropagation(); handleRefreshSkill(skill); }}
+        disabled={updatingSkillId === skill.id}
+        className={cn(look, "outline-none transition-colors hover:bg-amber-500/20 disabled:opacity-50")}
+        title={refreshLabel(skill)}
+      >
+        <RotateCcw className={cn("h-2.5 w-2.5", updatingSkillId === skill.id && "animate-spin")} />
+        {t("mySkills.updateActions.update")}
+      </button>
+    );
+  };
+
+  const PresetIcon = viewedPreset && getPresetIconOption(viewedPreset).icon;
+
   return (
     <div className="app-page">
       <div className="app-page-header pr-2 pb-1 flex items-center justify-between gap-3">
-        <h1 className="app-page-title flex items-center gap-2">
-          {t("mySkills.title")}
-          <span className="app-badge">
-            {skills.length}
-          </span>
-        </h1>
-
+        <div className="min-w-0">
+          <h1 className="app-page-title flex items-center gap-2">
+            {PresetIcon && <PresetIcon className="h-5 w-5 shrink-0 text-accent" />}
+            <span className="truncate">{viewedPreset ? viewedPreset.name : t("mySkills.title")}</span>
+            <span className="app-badge">
+              {viewedPreset ? viewedPreset.skill_count : skills.length}
+            </span>
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={clearFilters}
+                className="shrink-0 rounded-md px-1.5 py-0.5 text-[12px] font-medium tracking-normal tabular-nums text-accent-light transition-colors hover:bg-accent-bg"
+              >
+                {t("mySkills.shownOf", { shown: filtered.length, total: skills.length })}
+                {" · "}
+                {t("mySkills.clearFilters")}
+              </button>
+            )}
+          </h1>
+          {viewedPreset && (
+            <p className="app-page-subtitle">
+              {viewedPreset.description || t("mySkills.presetHint")}
+            </p>
+          )}
+        </div>
+        {viewedPreset && (
+          <button
+            type="button"
+            onClick={() => setPresetToAdd(viewedPreset)}
+            disabled={viewedPreset.skill_count === 0 || addingPresetId !== null}
+            className="app-toolbar-button app-toolbar-button-primary disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {addingPresetId
+              ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              : <Plus className="h-3.5 w-3.5" />}
+            {t("presetActions.addToAgents")}
+          </button>
+        )}
       </div>
+
+      {!viewedPreset && (
+        <>
+          <AgentControlSetupCard />
+          <NewRepoSkillsNotice library={skills} />
+        </>
+      )}
 
       <div className="app-toolbar">
         <div className="flex flex-1 items-center gap-3">
-          <div className="relative w-full min-w-[200px] max-w-[280px]">
+          <div className="relative w-full min-w-[150px] max-w-[280px]">
             <Search className="absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder={t("mySkills.searchPlaceholder")}
-              className="app-input w-full pl-9 font-medium"
+              className="app-input w-full px-9 font-medium"
               autoCapitalize="none"
               autoCorrect="off"
               spellCheck={false}
             />
-          </div>
-
-          <div className="app-segmented app-toolbar-segmented shrink-0">
-            {(["all", "enabled", "available"] as const).map((mode) => (
+            {search && (
               <button
-                key={mode}
-                onClick={() => setFilterMode(mode)}
-                className={cn(
-                  "app-segmented-button",
-                  filterMode === mode && "app-segmented-button-active"
-                )}
+                type="button"
+                onClick={() => setSearch("")}
+                title={t("mySkills.clearSearch")}
+                aria-label={t("mySkills.clearSearch")}
+                className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1 text-muted transition-colors hover:bg-surface-hover hover:text-secondary"
               >
-                {t(`mySkills.filters.${mode}`)}
+                <X className="h-3.5 w-3.5" />
               </button>
-            ))}
+            )}
           </div>
+          <FilterMenu
+            skills={skills}
+            channels={channelFilters}
+            sources={sourceSelection}
+            onChange={(channels, sources) => {
+              setChannelFilters(channels);
+              setSourceSelection(sources);
+            }}
+          />
 
+          {viewedPreset && (
+            <div className="app-segmented app-toolbar-segmented shrink-0">
+              {(["all", "enabled", "available"] as const).map((mode) => (
+                <button
+                  key={mode}
+                  onClick={() => setFilterMode(mode)}
+                  className={cn(
+                    "app-segmented-button",
+                    filterMode === mode && "app-segmented-button-active"
+                  )}
+                >
+                  {t(`mySkills.filters.${mode}`)}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Keep all library actions in one toolbar so they wrap together. */}
         <div className="flex items-center gap-3">
           <div className="app-segmented app-toolbar-segmented shrink-0">
-            {(() => {
-              const mode = getGitToolbarMode();
-              const meta = getGitStatusMeta(mode);
-              const Icon = meta.icon;
-              return (
+            {!viewedPreset && (
+              <>
+                {(() => {
+                  const mode = getGitToolbarMode();
+                  const meta = getGitStatusMeta(mode);
+                  const Icon = meta.icon;
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => navigate("/backup")}
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded-md px-3 py-2 text-[13px] font-medium transition-colors hover:bg-surface-hover hover:text-secondary",
+                        meta.className
+                      )}
+                      title={t("sidebar.backup")}
+                    >
+                      <Icon className={cn("h-3.5 w-3.5", meta.iconClassName)} />
+                      {meta.label}
+                    </button>
+                  );
+                })()}
                 <button
-                  type="button"
-                  onClick={() => navigate("/backup")}
-                  className={cn(
-                    "inline-flex items-center gap-1 rounded-md px-3 py-2 text-[13px] font-medium transition-colors hover:bg-surface-hover hover:text-secondary",
-                    meta.className
-                  )}
-                  title={t("sidebar.backup")}
+                  onClick={handleCheckAllUpdates}
+                  disabled={checkingAll}
+                  className="ml-2 mr-2 inline-flex items-center gap-1 rounded-md border-l border-border-subtle pl-4 pr-3 py-2 text-[13px] font-medium text-muted transition-colors hover:bg-surface-hover hover:text-secondary disabled:opacity-50"
                 >
-                  <Icon className={cn("h-3.5 w-3.5", meta.iconClassName)} />
-                  {meta.label}
+                  <RefreshCw className={cn("h-3.5 w-3.5", checkingAll && "animate-spin")} />
+                  {t("mySkills.updateActions.checkAll")}
                 </button>
-              );
-            })()}
+                <button
+                  onClick={handleUpdateAvailableSkills}
+                  disabled={batchUpdating || availableUpdateCount === 0}
+                  className="mr-2 inline-flex items-center gap-1 rounded-md px-3 py-2 text-[13px] font-medium text-accent-light transition-colors hover:bg-accent-bg disabled:opacity-50"
+                >
+                  <RotateCcw className={cn("h-3.5 w-3.5", batchUpdating && "animate-spin")} />
+                  {t("mySkills.updateActions.updateAvailable", { count: availableUpdateCount })}
+                </button>
+                <span aria-hidden="true" className="mx-1 h-5 w-px shrink-0 self-center bg-border-subtle" />
+              </>
+            )}
             <button
-              onClick={handleCheckAllUpdates}
-              disabled={checkingAll}
-              className="ml-2 mr-2 inline-flex items-center gap-1 rounded-md border-l border-border-subtle pl-4 pr-3 py-2 text-[13px] font-medium text-muted transition-colors hover:bg-surface-hover hover:text-secondary disabled:opacity-50"
-            >
-              <RefreshCw className={cn("h-3.5 w-3.5", checkingAll && "animate-spin")} />
-              {t("mySkills.updateActions.checkAll")}
-            </button>
-            <button
-              onClick={handleUpdateAvailableSkills}
-              disabled={batchUpdating || availableUpdateCount === 0}
-              className="mr-2 inline-flex items-center gap-1 rounded-md px-3 py-2 text-[13px] font-medium text-accent-light transition-colors hover:bg-accent-bg disabled:opacity-50"
-            >
-              <RotateCcw className={cn("h-3.5 w-3.5", batchUpdating && "animate-spin")} />
-              {t("mySkills.updateActions.updateAvailable", { count: availableUpdateCount })}
-            </button>
-            <button
-              onClick={handleGenerateNotes}
+              onClick={() => void handleGenerateNotes()}
               disabled={generatingNotes}
               title={t("mySkills.notes.generateTitle")}
-              className="mr-2 inline-flex items-center gap-1 rounded-md px-3 py-2 text-[13px] font-medium text-muted transition-colors hover:bg-surface-hover hover:text-secondary disabled:opacity-50"
+              className="inline-flex items-center gap-1 rounded-md px-3 py-2 text-[13px] font-medium text-muted transition-colors hover:bg-surface-hover hover:text-secondary disabled:opacity-50"
             >
               <Languages className={cn("h-3.5 w-3.5", generatingNotes && "animate-pulse")} />
               {t("mySkills.notes.generate")}
             </button>
-            <span aria-hidden="true" className="mx-1 h-5 w-px shrink-0 self-center bg-border-subtle" />
             <button
               onClick={() => setViewMode("grid")}
               className={cn(
@@ -1385,128 +1520,42 @@ export function MySkills() {
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-1 px-1 -mt-2 -mb-3">
-        {(["local", "import", "git", "skillssh"] as const).map((channel) => (
-          <button
-            key={channel}
-            onClick={() => setChannelFilters(toggleFilter(channelFilters, channel))}
-            className={cn(
-              "rounded-full px-2.5 py-0.5 text-[12px] font-medium transition-colors",
-              channelFilters.has(channel)
-                ? "bg-accent text-white dark:bg-accent dark:text-white"
-                : "bg-surface-hover text-muted hover:text-secondary"
-            )}
-          >
-            {t(`mySkills.sourceFilter.${channel}`)}
-          </button>
-        ))}
-        {/* Sources are picked from a menu, not rendered as pills: a library can
-            hold dozens of repos and directories. */}
-        <div className="relative">
-          <button
-            onClick={() => setSourceMenuOpen((open) => !open)}
-            aria-expanded={sourceMenuOpen}
-            disabled={sourceCandidates.length === 0}
-            className={cn(
-              "inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[12px] font-medium transition-colors disabled:opacity-40",
-              sourceSelection.size > 0
-                ? "bg-accent text-white dark:bg-accent dark:text-white"
-                : "bg-surface-hover text-muted hover:text-secondary"
-            )}
-          >
-            <FolderTree className="h-3 w-3" />
-            {t("mySkills.sourcePicker.label")}
-            {sourceSelection.size > 0 && ` (${sourceSelection.size})`}
-          </button>
-          {sourceMenuOpen && (
-            <>
-              <div className="fixed inset-0 z-40" onClick={() => setSourceMenuOpen(false)} />
-              {/* overscroll-contain stops a wheel that reaches the end of the
-                  list from scrolling the page underneath it. */}
-              <div className="absolute left-0 top-full z-50 mt-1 max-h-72 w-64 overflow-y-auto overscroll-contain rounded-lg border border-border bg-surface py-1 shadow-2xl">
-                {sourceSelection.size > 0 && (
-                  <button
-                    onClick={() => setSourceSelection(new Set())}
-                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] text-muted hover:bg-surface-hover hover:text-secondary"
-                  >
-                    <X className="h-3 w-3" />
-                    {t("mySkills.sourcePicker.clear")}
-                  </button>
-                )}
-                {sourceCandidates.map((candidate) => {
-                  const label = candidate.label || t("mySkills.sourcePicker.unknownSource");
-                  const checked = sourceSelection.has(candidate.key);
-                  return (
-                    <button
-                      key={candidate.key}
-                      onClick={() =>
-                        setSourceSelection((prev) => toggleFilter(prev, candidate.key))
-                      }
-                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] text-secondary hover:bg-surface-hover"
-                      title={label}
-                    >
-                      {checked ? (
-                        <SquareCheck className="h-3.5 w-3.5 shrink-0 text-accent" />
-                      ) : (
-                        <Square className="h-3.5 w-3.5 shrink-0 text-faint" />
-                      )}
-                      <span className="min-w-0 flex-1 truncate">{label}</span>
-                      <span className="shrink-0 text-[11px] text-faint">{candidate.count}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </>
+      {(availableUpdateCount > 0 || updatesOnly || allTags.length > 0) && (
+        <div className="-mb-3 -mt-2 flex items-start gap-1.5 px-1">
+          {/* Stays while it is on: updating the last one must not strand the filter. */}
+          {(availableUpdateCount > 0 || updatesOnly) && (
+            <button
+              type="button"
+              aria-pressed={updatesOnly}
+              onClick={() => setUpdatesOnly(!updatesOnly)}
+              className={cn(
+                "mt-px shrink-0 rounded-full px-2.5 py-0.5 text-[12px] font-medium tabular-nums transition-colors",
+                updatesOnly
+                  ? "bg-accent text-white dark:bg-accent dark:text-white"
+                  : "bg-surface-hover text-muted hover:text-secondary"
+              )}
+            >
+              {t("mySkills.updatesOnly", { count: availableUpdateCount })}
+            </button>
+          )}
+          {allTags.length > 0 && (
+            <TagFilterPills
+              tags={allTags}
+              selected={tagFilters}
+              onToggle={(tag) => setTagFilters(toggleFilter(tagFilters, tag))}
+              onClear={() => setTagFilters(new Set())}
+              hasUntagged={hasUntaggedSkill}
+              onTagContextMenu={(tag, event) =>
+                setTagMenu({
+                  tag,
+                  x: Math.min(event.clientX, window.innerWidth - 160),
+                  y: Math.min(event.clientY, window.innerHeight - 90),
+                })
+              }
+            />
           )}
         </div>
-        {allTags.length > 0 && (
-          <>
-            <span className="mx-0.5 h-3 w-px bg-border-subtle" />
-            {skills.some((s) => s.tags.length === 0) && (() => {
-              const isActive = tagFilters.has(UNTAGGED_FILTER);
-              return (
-                <button
-                  onClick={() => setTagFilters(toggleFilter(tagFilters, UNTAGGED_FILTER))}
-                  className={cn(
-                    "inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[12px] font-medium transition-colors",
-                    isActive
-                      ? "bg-surface-active text-primary"
-                      : "border border-dashed border-border text-muted hover:text-secondary"
-                  )}
-                  title={t("mySkills.tags.untagged")}
-                >
-                  <CircleSlash className="h-3 w-3" />
-                  {t("mySkills.tags.untagged")}
-                </button>
-              );
-            })()}
-            {allTags.map((tag) => {
-              const isActive = tagFilters.has(tag);
-              return (
-                <button
-                  key={tag}
-                  onClick={() => setTagFilters(toggleFilter(tagFilters, tag))}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    setTagMenu({
-                      tag,
-                      x: Math.min(e.clientX, window.innerWidth - 160),
-                      y: Math.min(e.clientY, window.innerHeight - 90),
-                    });
-                  }}
-                  title={t("mySkills.tags.manageHint")}
-                  className={cn(
-                    "rounded-full px-2.5 py-0.5 text-[12px] font-medium transition-colors",
-                    isActive ? getTagActiveColor(tag, allTags) : getTagColor(tag, allTags)
-                  )}
-                >
-                  {tag}
-                </button>
-              );
-            })}
-          </>
-        )}
-      </div>
+      )}
 
       {isMultiSelect && (
         <MultiSelectToolbar
@@ -1527,6 +1576,15 @@ export function MySkills() {
                   onSelect: handleBatchTogglePreset,
                 }]
               : []),
+            ...(anyRefreshableSelected
+              ? [{
+                  key: "update",
+                  label: t("mySkills.batchUpdate", { count: refreshableSelectedCount }),
+                  icon: <RotateCcw className="h-3.5 w-3.5" />,
+                  busy: batchUpdating,
+                  onSelect: handleBatchRefresh,
+                }]
+              : []),
             {
               key: "sync",
               label: t("mySkills.batchSyncAgents", { count: selectedIds.size }),
@@ -1541,15 +1599,6 @@ export function MySkills() {
             },
           ]}
           overflowActions={[
-            ...(anyRefreshableSelected
-              ? [{
-                  key: "update",
-                  label: t("mySkills.batchUpdate", { count: refreshableSelectedCount }),
-                  icon: <RotateCcw className="h-3.5 w-3.5" />,
-                  busy: batchUpdating,
-                  onSelect: handleBatchRefresh,
-                }]
-              : []),
             {
               key: "delete",
               tone: "danger" as const,
@@ -1561,6 +1610,7 @@ export function MySkills() {
           labels={{
             hint: t("mySkills.selectHint"),
             selected: t("mySkills.selectedCount", { count: selectedIds.size }),
+            hiddenSelected: hiddenTexts.toolbarNote,
             selectAll: t("mySkills.selectAll"),
             deselectAll: t("mySkills.deselectAll"),
             cancel: t("common.cancel"),
@@ -1578,6 +1628,18 @@ export function MySkills() {
           <p className="text-[13px] text-muted">
             {skills.length === 0 ? t("mySkills.addFirst") : t("mySkills.noMatch")}
           </p>
+          {skills.length === 0 && (
+            <div className="mt-4 flex gap-3">
+              <button onClick={() => navigate("/install?tab=local")} className="app-button-primary">
+                <Download className="h-4 w-4" />
+                {t("mySkills.scanImport")}
+              </button>
+              <button onClick={() => navigate("/install")} className="app-button-secondary">
+                <Plus className="h-4 w-4 text-tertiary" />
+                {t("mySkills.installNew")}
+              </button>
+            </div>
+          )}
           {hasActiveFilters && (
             <button onClick={clearFilters} className="app-button-secondary mt-4">
               {t("mySkills.clearFilters")}
@@ -1600,19 +1662,9 @@ export function MySkills() {
           >
           {sourceRows.map((row) => {
             if (row.kind === "group") {
-              const label = row.group.label || t("mySkills.sourcePicker.unknownSource");
-              return (
-                <button
-                  key={`group-${row.group.key}`}
-                  onClick={() =>
-                    setGroupOpen((prev) => ({ ...prev, [row.group.key]: !row.expanded }))
-                  }
-                  aria-expanded={row.expanded}
-                  className={cn(
-                    "flex items-center gap-1.5 rounded-md px-1 py-1.5 text-left text-[12px] font-semibold text-muted transition-colors hover:bg-surface-hover hover:text-secondary",
-                    viewMode === "grid" && "col-span-full"
-                  )}
-                >
+              const label = row.group.label || t("mySkills.filterMenu.unknownSource");
+              const header = (
+                <>
                   {row.expanded ? (
                     <ChevronDown className="h-3.5 w-3.5 shrink-0" />
                   ) : (
@@ -1622,6 +1674,34 @@ export function MySkills() {
                   <span className="shrink-0 text-[11px] font-medium text-faint">
                     {row.group.count}
                   </span>
+                </>
+              );
+              const layout = cn(
+                "flex items-center gap-1.5 rounded-md px-1 py-1.5 text-left text-[12px] font-semibold text-muted",
+                viewMode === "grid" && "col-span-full"
+              );
+
+              // A search forces every source open, so folding is not available
+              // and a toggle would be a button that cannot do anything. It is a
+              // plain row until the query is cleared.
+              if (!row.collapsible) {
+                return (
+                  <div key={`group-${row.group.key}`} className={layout}>
+                    {header}
+                  </div>
+                );
+              }
+
+              return (
+                <button
+                  key={`group-${row.group.key}`}
+                  onClick={() =>
+                    setGroupOpen((prev) => ({ ...prev, [row.group.key]: !row.expanded }))
+                  }
+                  aria-expanded={row.expanded}
+                  className={cn(layout, "transition-colors hover:bg-surface-hover hover:text-secondary")}
+                >
+                  {header}
                 </button>
               );
             }
@@ -1630,12 +1710,21 @@ export function MySkills() {
             const enabledInPreset = viewedPreset
               ? skill.preset_ids.includes(viewedPreset.id)
               : false;
+            // The library shows whether a skill is deployed globally, a preset's
+            // page whether it is part of the preset.
+            const lit = viewedPreset ? enabledInPreset : skill.targets.length > 0;
+            const dotTitle = t(
+              viewedPreset
+                ? enabledInPreset ? "mySkills.enabledButton" : "mySkills.notInPreset"
+                : lit ? "mySkills.deployed" : "mySkills.notDeployed"
+            );
+            const presetNames = presets
+              .filter((preset) => skill.preset_ids.includes(preset.id))
+              .map((preset) => preset.name)
+              .join(", ");
             const badge = statusBadge(skill);
             const hasUpdate =
               skill.update_status === "update_available" && canRefresh(skill);
-            // The header pill is hidden in multi-select, so the body badge has to
-            // take over — otherwise the update state vanishes entirely.
-            const showUpdatePill = hasUpdate && !isMultiSelect;
             const isMissingLocalSource =
               skill.update_status === "source_missing"
               && (skill.source_type === "local" || skill.source_type === "import");
@@ -1648,12 +1737,12 @@ export function MySkills() {
                   id={skill.id}
                   disabled={!canDrag}
                   className={
-                    tagEditSkillId === skill.id || menuSkillId === skill.id
+                    [tagEditSkillId, menuSkillId, agentsMenuSkillId].includes(skill.id)
                       ? "relative z-30"
                       : undefined
                   }
                   handleTitle={t("mySkills.dragToReorder")}
-                  handleClassName="absolute inset-0 flex cursor-grab items-center justify-center rounded-md text-faint opacity-0 transition-opacity hover:text-muted group-hover:opacity-100 active:cursor-grabbing"
+                  handleClassName="absolute inset-0 flex cursor-grab items-center justify-center rounded-md text-faint opacity-0 transition-opacity hover:text-muted group-hover:opacity-100 focus:opacity-100 active:cursor-grabbing"
                 >
                 {(dragHandle) => (
                 <div
@@ -1684,11 +1773,11 @@ export function MySkills() {
                             className={cn(
                               "h-2 w-2 rounded-full transition-opacity",
                               canDrag && "group-hover:opacity-0",
-                              enabledInPreset
+                              lit
                                 ? "bg-accent-light shadow-[0_0_0_3px_var(--color-accent-bg)]"
                                 : "bg-surface-active"
                             )}
-                            title={enabledInPreset ? t("mySkills.enabledButton") : t("mySkills.notInPreset")}
+                            title={dotTitle}
                           />
                           {dragHandle}
                         </>
@@ -1700,17 +1789,7 @@ export function MySkills() {
                     >
                       {displayName}
                     </h3>
-                    {showUpdatePill && (
-                      <button
-                        onClick={(e) => { e.stopPropagation(); handleRefreshSkill(skill); }}
-                        disabled={updatingSkillId === skill.id}
-                        className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-amber-600 outline-none transition-colors hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-400"
-                        title={refreshLabel(skill)}
-                      >
-                        <RotateCcw className={cn("h-2.5 w-2.5", updatingSkillId === skill.id && "animate-spin")} />
-                        {t("mySkills.updateActions.update")}
-                      </button>
-                    )}
+                    {hasUpdate && updatePill(skill)}
                     {!isMultiSelect && (
                       <>
                         <CardActionMenu
@@ -1722,80 +1801,25 @@ export function MySkills() {
                               ? "opacity-100"
                               : "opacity-0 group-hover:opacity-100"
                           )}
-                          actions={[
-                            {
-                              key: "check",
-                              label: t("mySkills.updateActions.check"),
-                              icon: <RefreshCw className={cn("h-3.5 w-3.5", checkingSkillId === skill.id && "animate-spin")} />,
-                              disabled: checkingSkillId === skill.id,
-                              onSelect: () => handleCheckUpdate(skill),
-                            },
-                            ...(canRefresh(skill)
-                              ? [{
-                                  key: "refresh",
-                                  label: refreshLabel(skill),
-                                  icon: <RotateCcw className={cn("h-3.5 w-3.5", updatingSkillId === skill.id && "animate-spin")} />,
-                                  disabled: updatingSkillId === skill.id,
-                                  onSelect: () => handleRefreshSkill(skill),
-                                }]
-                              : []),
-                            {
-                              key: "delete",
-                              label: t("common.delete"),
-                              icon: <Trash2 className="h-3.5 w-3.5" />,
-                              danger: true,
-                              onSelect: () => setSkillToDelete(skill),
-                            },
-                          ]}
+                          actions={[noteAction(skill), ...skillMenuActions(skill)]}
                         />
-                        <ToggleSwitch
-                          checked={enabledInPreset}
-                          disabled={!viewedPreset}
-                          onChange={() => handleTogglePreset(skill)}
-                          title={enabledInPreset ? t("mySkills.enabledButton") : t("mySkills.enable")}
-                        />
+                        {viewedPreset && (
+                          <ToggleSwitch
+                            checked={enabledInPreset}
+                            onChange={() => handleTogglePreset(skill)}
+                            title={enabledInPreset ? t("mySkills.enabledButton") : t("mySkills.enable")}
+                          />
+                        )}
                       </>
                     )}
                   </div>
 
                   <div className="px-3.5 pb-3">
-                    <p className="text-[13px] leading-[18px] text-muted truncate">
+                    <p className="line-clamp-2 text-[13px] leading-[18px] text-muted">
                       {skill.description || "—"}
                     </p>
-                    {noteEditSkillId === skill.id ? (
-                      <textarea
-                        value={noteDraft}
-                        onChange={(e) => setNoteDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" && !e.shiftKey) {
-                            e.preventDefault();
-                            void handleSaveCardNote(skill);
-                          }
-                          if (e.key === "Escape") {
-                            setNoteEditSkillId(null);
-                          }
-                        }}
-                        onBlur={() => void handleSaveCardNote(skill)}
-                        onClick={(e) => e.stopPropagation()}
-                        rows={2}
-                        autoFocus
-                        disabled={noteSaving}
-                        className="mt-1 w-full resize-y rounded-md border border-accent/60 bg-background px-1.5 py-1 text-[12px] leading-[17px] text-secondary outline-none"
-                      />
-                    ) : skill.notes ? (
-                      <p
-                        className="mt-1 cursor-text truncate text-[12px] leading-[17px] text-faint transition-colors hover:text-secondary"
-                        title={`${skill.notes}（点击编辑）`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setNoteDraft(skill.notes ?? "");
-                          setNoteEditSkillId(skill.id);
-                        }}
-                      >
-                        {skill.notes}
-                      </p>
-                    ) : null}
-                    {((badge && !showUpdatePill) || conflictIds.has(skill.id)) && (
+                    {(skill.note || noteEditSkillId === skill.id) && noteEditor(skill)}
+                    {((badge && !hasUpdate) || conflictIds.has(skill.id)) && (
                       <div className="mt-2 flex flex-wrap items-center gap-1.5">
                         {conflictIds.has(skill.id) && (
                           <button
@@ -1806,7 +1830,7 @@ export function MySkills() {
                             {t("mySkills.needsAttention")}
                           </button>
                         )}
-                        {badge && !showUpdatePill && (
+                        {badge && !hasUpdate && (
                           <span
                             className={cn(
                               "rounded-full px-2 py-0.5 text-[13px] font-medium",
@@ -1836,74 +1860,19 @@ export function MySkills() {
                         )}
                       </div>
                     )}
-                    <div className="mt-2 flex flex-wrap items-center gap-1">
-                      {skill.tags.map((tag) => (
-                        <span
-                          key={tag}
-                          className={cn(
-                            "group/tag inline-flex items-center gap-0.5 rounded-full px-2 py-0.5 text-[11px] font-medium",
-                            getTagColor(tag, allTags)
-                          )}
-                        >
-                          {tag}
-                          <button
-                            onClick={(e) => { e.stopPropagation(); handleRemoveTag(skill, tag); }}
-                            className="hidden group-hover/tag:inline-flex rounded-full p-0 opacity-60 hover:opacity-100"
-                          >
-                            <X className="h-2.5 w-2.5" />
-                          </button>
-                        </span>
-                      ))}
-                      {tagEditSkillId === skill.id ? (
-                        <div className="relative" onClick={(e) => e.stopPropagation()}>
-                          <input
-                            ref={tagInputRef}
-                            type="text"
-                            value={tagInput}
-                            onChange={(e) => setTagInput(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter") { handleAddTag(skill); }
-                              if (e.key === "Escape") { setTagEditSkillId(null); setTagInput(""); }
-                            }}
-                            onBlur={() => {
-                              if (tagInput.trim()) handleAddTag(skill);
-                              else { setTagEditSkillId(null); setTagInput(""); }
-                            }}
-                            placeholder={t("mySkills.tags.addTag")}
-                            className="h-5 w-28 rounded-full border border-border-subtle bg-transparent px-1.5 text-[11px] text-secondary outline-none focus:border-accent"
-                            autoCapitalize="none"
-                            autoCorrect="off"
-                            autoComplete="off"
-                            spellCheck={false}
-                            autoFocus
-                          />
-                          {getTagOptions(skill, tagInput).length > 0 && (
-                            <div className="absolute left-0 top-6 z-50 max-h-56 min-w-[112px] max-w-[180px] overflow-y-auto rounded-md border border-border-subtle bg-surface p-1 shadow-lg">
-                              {getTagOptions(skill, tagInput).map((tagOption) => (
-                                <button
-                                  key={tagOption}
-                                  type="button"
-                                  onMouseDown={(e) => e.preventDefault()}
-                                  onClick={(e) => { e.stopPropagation(); handleAddTag(skill, tagOption); }}
-                                  className="w-full truncate rounded-md px-1.5 py-1 text-left text-[11px] text-secondary hover:bg-surface-hover"
-                                  title={tagOption}
-                                >
-                                  {tagOption}
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      ) : (
-                        <button
-                          onClick={(e) => { e.stopPropagation(); setTagEditSkillId(skill.id); setTagInput(""); }}
-                          className="inline-flex items-center rounded-full p-0.5 text-faint transition-colors hover:text-muted opacity-0 group-hover:opacity-100"
-                          title={t("mySkills.tags.addTag")}
-                        >
-                          <Plus className="h-3 w-3" />
-                        </button>
-                      )}
-                    </div>
+                    <SkillTagEditor
+                      className="mt-2"
+                      tags={skill.tags}
+                      allTags={allTags}
+                      editing={tagEditSkillId === skill.id}
+                      value={tagInput}
+                      onValueChange={setTagInput}
+                      onStartEditing={() => { setTagEditSkillId(skill.id); setTagInput(""); }}
+                      onStopEditing={() => { setTagEditSkillId(null); setTagInput(""); }}
+                      onAdd={(tag) => { void handleAddTag(skill, tag); }}
+                      onRemove={(tag) => { void handleRemoveTag(skill, tag); }}
+                      addButtonClassName="opacity-0 group-hover:opacity-100"
+                    />
                   </div>
 
                   <div className="mt-auto flex items-center justify-between gap-2 border-t border-border-faint px-3.5 py-2.5">
@@ -1912,19 +1881,21 @@ export function MySkills() {
                         {sourceIcon(skill.source_type)}
                         {sourceTypeLabel(skill)}
                       </span>
-                      {enabledInPreset && (
+                      {presetNames && (
                         <>
                           <span className="text-faint">·</span>
-                          <span className="truncate text-[12px] font-medium text-amber-600 dark:text-amber-400/80">
-                            {viewedPresetName}
+                          <span
+                            className="truncate text-[12px] font-medium text-amber-600 dark:text-amber-400/80"
+                            title={presetNames}
+                          >
+                            {presetNames}
                           </span>
                         </>
                       )}
                     </div>
-                    <SyncDots
+                    <AgentDots
                       className="shrink-0"
-                      skill={skill}
-                      tools={tools}
+                      agents={agentsOf(skill)}
                       limit={6}
                       onToggle={
                         isMultiSelect
@@ -1932,6 +1903,8 @@ export function MySkills() {
                           : (tool, enabled) => handleToggleSkillTarget(skill, tool, enabled)
                       }
                       pendingKey={togglingTarget?.skillId === skill.id ? togglingTarget.tool : null}
+                      covered={removalDialog !== null}
+                      onOpenChange={(open) => setAgentsMenuSkillId(open ? skill.id : null)}
                     />
                   </div>
                 </div>
@@ -1945,9 +1918,9 @@ export function MySkills() {
                 key={skill.id}
                 id={skill.id}
                 disabled={!canDrag}
-                className={menuSkillId === skill.id ? "relative z-30" : undefined}
+                className={[menuSkillId, agentsMenuSkillId].includes(skill.id) ? "relative z-30" : undefined}
                 handleTitle={t("mySkills.dragToReorder")}
-                handleClassName="absolute inset-0 flex cursor-grab items-center justify-center rounded-md text-faint opacity-0 transition-opacity hover:text-muted group-hover:opacity-100 active:cursor-grabbing"
+                handleClassName="absolute inset-0 flex cursor-grab items-center justify-center rounded-md text-faint opacity-0 transition-opacity hover:text-muted group-hover:opacity-100 focus:opacity-100 active:cursor-grabbing"
               >
               {(dragHandle) => (
               <div
@@ -1976,11 +1949,11 @@ export function MySkills() {
                         className={cn(
                           "h-2 w-2 rounded-full transition-opacity",
                           canDrag && "group-hover:opacity-0",
-                          enabledInPreset
+                          lit
                             ? "bg-accent-light shadow-[0_0_0_3px_var(--color-accent-bg)]"
                             : "bg-surface-active"
                         )}
-                        title={enabledInPreset ? t("mySkills.enabledButton") : t("mySkills.notInPreset")}
+                        title={dotTitle}
                       />
                       {dragHandle}
                     </>
@@ -1994,9 +1967,14 @@ export function MySkills() {
                   {displayName}
                 </h3>
 
-                <p className="min-w-0 flex-1 truncate text-[13px] text-muted">
-                  {skill.description || "—"}
-                </p>
+                {noteEditSkillId === skill.id ? noteEditor(skill, "-my-1.5 min-w-0 flex-1") : (
+                  <p
+                    className="min-w-0 flex-1 truncate text-[13px] text-muted"
+                    title={skill.note ? skill.description ?? undefined : undefined}
+                  >
+                    {skill.note || skill.description || "—"}
+                  </p>
+                )}
 
                 <div className="flex shrink-0 items-center gap-1.5">
                   {skill.tags.map((tag) => (
@@ -2022,17 +2000,7 @@ export function MySkills() {
                       {t("mySkills.needsAttention")}
                     </button>
                   )}
-                  {hasUpdate && !isMultiSelect ? (
-                    <button
-                      onClick={(e) => { e.stopPropagation(); handleRefreshSkill(skill); }}
-                      disabled={updatingSkillId === skill.id}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-amber-600 outline-none transition-colors hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-400"
-                      title={refreshLabel(skill)}
-                    >
-                      <RotateCcw className={cn("h-2.5 w-2.5", updatingSkillId === skill.id && "animate-spin")} />
-                      {t("mySkills.updateActions.update")}
-                    </button>
-                  ) : badge && (
+                  {hasUpdate ? updatePill(skill) : badge && (
                     <span
                       className={cn(
                         "rounded-full px-2 py-0.5 text-[12px] font-medium",
@@ -2042,9 +2010,8 @@ export function MySkills() {
                       {badge.label}
                     </span>
                   )}
-                  <SyncDots
-                    skill={skill}
-                    tools={tools}
+                  <AgentDots
+                    agents={agentsOf(skill)}
                     limit={6}
                     size="sm"
                     onToggle={
@@ -2053,14 +2020,19 @@ export function MySkills() {
                         : (tool, enabled) => handleToggleSkillTarget(skill, tool, enabled)
                     }
                     pendingKey={togglingTarget?.skillId === skill.id ? togglingTarget.tool : null}
+                    covered={removalDialog !== null}
+                    onOpenChange={(open) => setAgentsMenuSkillId(open ? skill.id : null)}
                   />
                   <span className="inline-flex items-center gap-1 text-[13px] text-muted">
                     {sourceIcon(skill.source_type)}
                     {sourceTypeLabel(skill)}
                   </span>
-                  {enabledInPreset && (
-                    <span className="text-[13px] font-medium text-amber-600 dark:text-amber-400/80">
-                      {viewedPresetName}
+                  {presetNames && (
+                    <span
+                      className="max-w-[160px] truncate text-[13px] font-medium text-amber-600 dark:text-amber-400/80"
+                      title={presetNames}
+                    >
+                      {presetNames}
                     </span>
                   )}
                 </div>
@@ -2095,38 +2067,15 @@ export function MySkills() {
                           ? "opacity-100"
                           : "opacity-0 group-hover:opacity-100"
                       )}
-                      actions={[
-                        {
-                          key: "check",
-                          label: t("mySkills.updateActions.check"),
-                          icon: <RefreshCw className={cn("h-3.5 w-3.5", checkingSkillId === skill.id && "animate-spin")} />,
-                          disabled: checkingSkillId === skill.id,
-                          onSelect: () => handleCheckUpdate(skill),
-                        },
-                        ...(canRefresh(skill)
-                          ? [{
-                              key: "refresh",
-                              label: refreshLabel(skill),
-                              icon: <RotateCcw className={cn("h-3.5 w-3.5", updatingSkillId === skill.id && "animate-spin")} />,
-                              disabled: updatingSkillId === skill.id,
-                              onSelect: () => handleRefreshSkill(skill),
-                            }]
-                          : []),
-                        {
-                          key: "delete",
-                          label: t("common.delete"),
-                          icon: <Trash2 className="h-3.5 w-3.5" />,
-                          danger: true,
-                          onSelect: () => setSkillToDelete(skill),
-                        },
-                      ]}
+                      actions={[noteAction(skill), ...skillMenuActions(skill)]}
                     />
-                    <ToggleSwitch
-                      checked={enabledInPreset}
-                      disabled={!viewedPreset}
-                      onChange={() => handleTogglePreset(skill)}
-                      title={enabledInPreset ? t("mySkills.enabledButton") : t("mySkills.enable")}
-                    />
+                    {viewedPreset && (
+                      <ToggleSwitch
+                        checked={enabledInPreset}
+                        onChange={() => handleTogglePreset(skill)}
+                        title={enabledInPreset ? t("mySkills.enabledButton") : t("mySkills.enable")}
+                      />
+                    )}
                   </div>
                 )}
               </div>
@@ -2144,30 +2093,67 @@ export function MySkills() {
         skill={selectedSkill}
         onClose={closeSkillDetail}
         tools={tools}
-        toolToggles={toolToggles}
-        togglingTool={togglingToolKey}
-        onToggleTool={handleToggleSkillTool}
-        isActivePreset={Boolean(viewedPreset && viewedPreset.id === activePreset?.id)}
+        togglingTool={selectedSkill && togglingTarget?.skillId === selectedSkill.id ? togglingTarget.tool : null}
+        onToggleTool={selectedSkill ? (toolKey, enabled) => { void handleToggleSkillTarget(selectedSkill, toolKey, enabled); } : undefined}
         projects={projects}
         onProjectsChanged={refreshProjects}
-        onNotesChanged={refreshManagedSkills}
+        viewedPresetName={viewedPreset?.name ?? null}
+        inViewedPreset={Boolean(viewedPreset && selectedSkill?.preset_ids.includes(viewedPreset.id))}
+        onTogglePreset={selectedSkill && viewedPreset ? () => { void handleTogglePreset(selectedSkill); } : undefined}
+        menuActions={selectedSkill ? skillMenuActions(selectedSkill) : undefined}
+        canRefresh={selectedSkill ? canRefresh(selectedSkill) : false}
+        refreshLabel={selectedSkill ? refreshLabel(selectedSkill) : undefined}
+        updating={!!selectedSkill && updatingSkillId === selectedSkill.id}
+        checking={!!selectedSkill && checkingSkillId === selectedSkill.id}
+        onRefresh={selectedSkill ? () => { void handleRefreshSkill(selectedSkill); } : undefined}
+        onCheckUpdate={selectedSkill ? () => { void handleCheckUpdate(selectedSkill); } : undefined}
+        onRelinkSource={selectedSkill ? () => { void handleRelinkSource(selectedSkill); } : undefined}
+        onDetachSource={selectedSkill ? () => { void handleDetachSource(selectedSkill); } : undefined}
+        allTags={allTags}
+        onAddTag={selectedSkill ? (tag) => handleAddTag(selectedSkill, tag) : undefined}
+        onRemoveTag={selectedSkill ? (tag) => { void handleRemoveTag(selectedSkill, tag); } : undefined}
+        onSaveNote={selectedSkill ? (value) => { void handleSaveNote(selectedSkill, value); } : undefined}
       />
 
+      {/* Before the confirmation, which opens on top of it. */}
+      <HeldBackDialog
+        skills={heldBackSkills}
+        updatingId={updatingSkillId}
+        covered={pendingRemoval !== null}
+        onUpdate={(skillId) => {
+          const skill = skills.find((s) => s.id === skillId);
+          if (skill) void handleRefreshSkill(skill);
+        }}
+        onClose={() => setHeldBack({ ids: [], presetId: null })}
+      />
       <ConfirmDialog
         open={pendingRemoval !== null}
         tone="warning"
-        title={t("mySkills.updateActions.removalTitle")}
-        message={t("mySkills.updateActions.removalMessage", {
-          name: pendingRemoval?.skill.name ?? "",
-          count: pendingRemoval?.removals.length ?? 0,
-        })}
+        title={t(
+          pendingRemovalOverwrites
+            ? "mySkills.updateActions.overwriteTitle"
+            : "mySkills.updateActions.removalTitle"
+        )}
+        message={t(
+          pendingRemovalOverwrites
+            ? "mySkills.updateActions.overwriteMessage"
+            : "mySkills.updateActions.removalMessage",
+          {
+            name: pendingRemoval?.skill.name ?? "",
+            count: pendingRemoval?.removals.length ?? 0,
+          }
+        )}
         // Every path, never a truncated sample: recognising one's own file is
         // the whole point, and it might be the twenty-first.
         details={pendingRemoval?.removals.map((r) =>
-          r.location === "library" ? r.path : `${r.location}: ${r.path}`
+          r.kind === "overwritten"
+            ? `${r.path}${t("mySkills.updateActions.overwrittenMark")}`
+            : r.path
         )}
         confirmLabel={t("mySkills.updateActions.removalConfirm")}
-        onClose={() => setPendingRemoval(null)}
+        // Runs after onConfirm too, which brings up a new question when the
+        // files changed since this one: only take down the one asked here.
+        onClose={() => setPendingRemoval((now) => (now === pendingRemoval ? null : now))}
         onConfirm={async () => {
           const target = pendingRemoval?.skill;
           const approval = pendingRemoval?.approval ?? undefined;
@@ -2183,7 +2169,7 @@ export function MySkills() {
       />
       <ConfirmDialog
         open={batchDeleteConfirm}
-        message={t("mySkills.batchDeleteConfirm", { count: selectedIds.size })}
+        message={hiddenTexts.deleteConfirm}
         onClose={() => setBatchDeleteConfirm(false)}
         onConfirm={handleBatchDelete}
       />
@@ -2263,6 +2249,20 @@ export function MySkills() {
         onClose={() => setBatchSyncDialogOpen(false)}
         onApply={handleBatchSyncAgents}
       />
+      <BatchSyncAgentDialog
+        open={presetToAdd !== null}
+        skills={skills.filter((s) => presetToAdd && s.preset_ids.includes(presetToAdd.id))}
+        tools={tools}
+        title={t("presetActions.addToAgentsTitle", { name: presetToAdd?.name })}
+        description={t("presetActions.addToAgentsDescription")}
+        applyLabel={t("presetActions.add")}
+        onClose={() => setPresetToAdd(null)}
+        onApply={async (agentKeys) => {
+          if (presetToAdd) await addPreset(presetToAdd, () => api.addPresetToAgents(presetToAdd.id, agentKeys));
+        }}
+      />
+      {presetBlockedDialog}
+      {removalDialog}
     </div>
   );
 }

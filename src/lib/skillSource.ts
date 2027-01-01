@@ -75,6 +75,10 @@ function parseGitRef(ref: string): SkillSourceInfo | null {
   return { key: `repo:${host}/${path}`, label, kind: "repo" };
 }
 
+/** `owner/repo` for a repository URL, also in GitHub's `/tree/<branch>` form. */
+export const gitRepoLabel = (url: string) =>
+  parseGitRef(url.replace(/\/tree\/.+$/, ""))?.label ?? url;
+
 /**
  * The many call sites differ only in which of the two references wins, so the
  * pair is normalised once: prefer the resolved URL and fall back to the raw one.
@@ -165,6 +169,18 @@ export function getSkillSourceInfo(skill: ManagedSkill): SkillSourceInfo {
   // `source_ref` happens to have two segments (`docs/skills`) would otherwise
   // read as the repository `github.com/docs/skills`.
   return { key: "unknown", label: null, kind: "unknown" };
+}
+
+/** One row of the Source menu: the grouping key, its label, and how many skills it holds. */
+export type SkillSourceCandidate = Pick<SkillSourceInfo, "key" | "label"> & { count: number };
+
+/**
+ * The Source menu for a list of skills. Call it with the result of the *other*
+ * filters and before the Source filter, or picking one Source would remove the
+ * others from the menu the user needs in order to switch.
+ */
+export function sourceCandidates(skills: ManagedSkill[]): SkillSourceCandidate[] {
+  return buildSourceGroups(skills).map(({ key, label, count }) => ({ key, label, count }));
 }
 
 /**

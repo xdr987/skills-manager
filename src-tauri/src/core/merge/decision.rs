@@ -8,10 +8,11 @@
 //! same plan (§10 convergence).
 
 use anyhow::{Result, bail};
+use git2::Oid;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::snapshot::{FileEntry, SkillObj, Snapshot, attrs_eq, skill_identical};
-use crate::core::sync_metadata::{SkillMetaFile, path_key};
+use crate::core::sync_metadata::{SkillMetaFile, SourceMeta, path_key};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -82,10 +83,15 @@ pub fn decide(input: &DecisionInput) -> Result<MergePlan> {
         };
         match snap.skills.get(id) {
             Some(obj) => {
+                let mut meta = obj.meta.clone();
+                // Either device may have pinned its own side of the same skill.
+                if let (Some(o), Some(t)) = (input.ours.skills.get(id), input.theirs.skills.get(id)) {
+                    meta.source.revision = merged_revision(obj.content, &obj.meta.source, [o, t]);
+                }
                 plan.skills.insert(
                     id.clone(),
                     PlannedSkill {
-                        meta: obj.meta.clone(),
+                        meta,
                         content: obj.content,
                         renamed_for_collision: false,
                         changed_from_theirs: *side == Side::Theirs,
@@ -129,7 +135,9 @@ pub fn decide(input: &DecisionInput) -> Result<MergePlan> {
             }
             (None, Some(o), Some(t)) => {
                 if skill_identical(o, t) {
-                    plan.skills.insert(id.clone(), planned(o, false));
+                    let mut skill = planned(o, false);
+                    skill.meta.source.revision = merged_revision(o.content, &o.meta.source, [o, t]);
+                    plan.skills.insert(id.clone(), skill);
                 } else {
                     // 双新增分叉 → true conflict, keep ours.
                     plan.skills.insert(id.clone(), planned(o, false));
@@ -247,6 +255,35 @@ enum ComponentOutcome {
     Conflict,
 }
 
+/// `x` differs from `b` only in that its source subpath swapped Windows `\`
+/// separators for `/`. Windows clients wrote `\` before #720 and rewrite the
+/// subpath on every update, so this one-time flip must not conflict with an
+/// edit (tags, enabled, name) made on another device.
+fn only_separators_normalized(b: &SkillMetaFile, x: &SkillMetaFile) -> bool {
+    let Some(subpath) = b.source.subpath.as_deref().filter(|s| s.contains('\\')) else {
+        return false;
+    };
+    let mut normalized = b.clone();
+    normalized.source.subpath = Some(subpath.replace('\\', "/"));
+    attrs_eq(&normalized, x)
+}
+
+/// The installed revision of a merged skill: that of a side holding both the
+/// merged content and the merged source, since it is only true of those. With
+/// two such sides either will do, as the skill is the same at both revisions;
+/// the larger is taken so that every device picks the same one.
+fn merged_revision(
+    content: Option<Oid>,
+    source: &SourceMeta,
+    sides: [&SkillObj; 2],
+) -> Option<String> {
+    sides
+        .into_iter()
+        .filter(|s| s.content == content && s.meta.source.same_origin(source))
+        .filter_map(|s| s.meta.source.revision.clone())
+        .max()
+}
+
 /// Component-level merge (§3): content / path / attrs each decide
 /// independently; any per-component two-sided divergence conflicts the whole
 /// skill.
@@ -270,15 +307,23 @@ fn merge_components(b: &SkillObj, o: &SkillObj, t: &SkillObj) -> ComponentOutcom
 
     let content = pick(&b.content, &o.content, &t.content);
     let path = pick(&b.meta.path, &o.meta.path, &t.meta.path);
-    // attrs are one component: enabled + tags + source move together.
+    // attrs are one component: name + enabled + tags + source move together.
     let attrs_changed_o = !attrs_eq(&b.meta, &o.meta);
     let attrs_changed_t = !attrs_eq(&b.meta, &t.meta);
-    let attrs: Option<(&SkillMetaFile, bool)> = match (attrs_changed_o, attrs_changed_t) {
-        (false, false) | (true, false) => Some((&o.meta, false)),
-        (false, true) => Some((&t.meta, true)),
+    let attrs: Option<(SkillMetaFile, bool)> = match (attrs_changed_o, attrs_changed_t) {
+        (false, false) | (true, false) => Some((o.meta.clone(), false)),
+        (false, true) => Some((t.meta.clone(), true)),
         (true, true) => {
             if attrs_eq(&o.meta, &t.meta) {
-                Some((&o.meta, false))
+                Some((o.meta.clone(), false))
+            } else if only_separators_normalized(&b.meta, &o.meta)
+                && t.meta.source.same_origin(&b.meta.source)
+            {
+                Some((SkillMetaFile { source: o.meta.source.clone(), ..t.meta.clone() }, true))
+            } else if only_separators_normalized(&b.meta, &t.meta)
+                && o.meta.source.same_origin(&b.meta.source)
+            {
+                Some((SkillMetaFile { source: t.meta.source.clone(), ..o.meta.clone() }, true))
             } else {
                 None
             }
@@ -292,12 +337,15 @@ fn merge_components(b: &SkillObj, o: &SkillObj, t: &SkillObj) -> ComponentOutcom
             let meta = SkillMetaFile {
                 schema_version: attrs_src.schema_version,
                 skill_id: o.meta.skill_id.clone(),
+                name: attrs_src.name.clone(),
                 path: path.clone(),
                 path_key: path_key(path),
                 enabled: attrs_src.enabled,
                 tags: attrs_src.tags.clone(),
-                source: attrs_src.source.clone(),
-                notes: attrs_src.notes.clone(),
+                source: SourceMeta {
+                    revision: merged_revision(*content, &attrs_src.source, [o, t]),
+                    ..attrs_src.source.clone()
+                },
             };
             let from_theirs = c_t || p_t || a_t;
             ComponentOutcome::Merged {
@@ -490,7 +538,6 @@ fn suffixed_path(path: &str, n: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::sync_metadata::SourceMeta;
 
     fn oid(n: u8) -> git2::Oid {
         git2::Oid::from_str(&format!("{:040x}", n)).unwrap()
@@ -502,16 +549,17 @@ mod tests {
             meta: SkillMetaFile {
                 schema_version: 1,
                 skill_id: id.to_string(),
+                name: None,
                 path: path.to_string(),
                 path_key: path_key(path),
                 enabled,
                 tags: tags.iter().map(|s| s.to_string()).collect(),
-                notes: None,
                 source: SourceMeta {
                     source_type: "import".to_string(),
                     ref_: None,
                     subpath: None,
                     branch: None,
+                    revision: None,
                 },
             },
             content: Some(oid(content)),
@@ -553,6 +601,43 @@ mod tests {
         assert!(!plan.skills.contains_key("del-both"));
         assert!(plan.new_conflicts.is_empty());
         assert_eq!(plan.updated_from_theirs, vec!["only-theirs"]);
+    }
+
+    fn git_skill(subpath: &str, tags: &[&str]) -> SkillObj {
+        let mut obj = skill("s", "s", 1, true, tags);
+        obj.meta.source = SourceMeta {
+            source_type: "git".to_string(),
+            ref_: Some("https://example.com/r.git".to_string()),
+            subpath: Some(subpath.to_string()),
+            branch: None,
+            revision: None,
+        };
+        obj
+    }
+
+    #[test]
+    fn separator_only_subpath_flip_merges_with_a_tag_edit_either_way() {
+        // A Windows client from before #720 wrote `skills\x`; an update on one
+        // device rewrites it as `skills/x` while the other device adds a tag.
+        let base = snap(vec![git_skill("skills\\x", &[])]);
+        let flipped = snap(vec![git_skill("skills/x", &[])]);
+        let tagged = snap(vec![git_skill("skills\\x", &["t"])]);
+
+        let a = decide_simple(&base, &flipped, &tagged);
+        let b = decide_simple(&base, &tagged, &flipped);
+        assert!(a.new_conflicts.is_empty() && b.new_conflicts.is_empty());
+        assert_eq!(a.skills["s"].meta, b.skills["s"].meta);
+        assert_eq!(a.skills["s"].meta.source.subpath.as_deref(), Some("skills/x"));
+        assert_eq!(a.skills["s"].meta.tags, vec!["t"]);
+    }
+
+    #[test]
+    fn real_subpath_change_against_a_tag_edit_still_conflicts() {
+        let base = snap(vec![git_skill("skills\\x", &[])]);
+        let moved = snap(vec![git_skill("skills/y", &[])]);
+        let tagged = snap(vec![git_skill("skills\\x", &["t"])]);
+        assert_eq!(decide_simple(&base, &moved, &tagged).new_conflicts.len(), 1);
+        assert_eq!(decide_simple(&base, &tagged, &moved).new_conflicts.len(), 1);
     }
 
     #[test]
@@ -617,6 +702,22 @@ mod tests {
     }
 
     #[test]
+    fn installed_name_merges_with_content_changes() {
+        let original = skill("s", "p", 1, true, &[]);
+        let mut named = original.clone();
+        named.meta.name = Some("my-custom-name".to_string());
+        let edited = skill("s", "p", 2, true, &[]);
+        let base = snap(vec![original]);
+        // A legacy device edits content while the other upgrades metadata.
+        for (ours, theirs) in [(edited.clone(), named.clone()), (named, edited)] {
+            let plan = decide_simple(&base, &snap(vec![ours]), &snap(vec![theirs]));
+            assert!(plan.new_conflicts.is_empty());
+            assert_eq!(plan.skills["s"].content, Some(oid(2)));
+            assert_eq!(plan.skills["s"].meta.name.as_deref(), Some("my-custom-name"));
+        }
+    }
+
+    #[test]
     fn attrs_move_as_one_component() {
         let base = snap(vec![skill("s", "p", 1, true, &["a"])]);
         // ours toggles enabled; theirs edits tags → same component both
@@ -672,6 +773,28 @@ mod tests {
         assert_eq!(plan.skills["s"].content, Some(oid(3)));
         assert!(plan.new_conflicts.is_empty());
         assert_eq!(plan.still_pending, vec!["s"]);
+    }
+
+    #[test]
+    fn a_pin_held_on_both_devices_gives_one_revision() {
+        let at = |revision: Option<&str>| {
+            let mut obj = git_skill("skills/x", &[]);
+            obj.meta.source.revision = revision.map(str::to_string);
+            snap(vec![obj])
+        };
+        let pinned = BTreeMap::from([("s".to_string(), Side::Ours)]);
+        let empty = BTreeMap::new();
+        let merged = |ours: &Snapshot, theirs: &Snapshot| {
+            let base = at(Some("r0"));
+            let input = DecisionInput {
+                base: &base, ours, theirs, pinned: &pinned, ours_touch: &empty, theirs_touch: &empty,
+            };
+            decide(&input).unwrap().skills["s"].meta.source.revision.clone()
+        };
+        let (a, b, older_app) = (at(Some("r1")), at(Some("r2")), at(None));
+        assert_eq!(merged(&a, &b), Some("r2".to_string()));
+        assert_eq!(merged(&b, &a), Some("r2".to_string()));
+        assert_eq!(merged(&older_app, &a), Some("r1".to_string()));
     }
 
     // ── whole-file newest-wins ──

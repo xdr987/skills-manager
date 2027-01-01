@@ -296,6 +296,12 @@ pub fn hash_directory(dir: &Path) -> Result<String> {
     Ok(hash_entries(&list_content_files(dir)))
 }
 
+/// [`hash_directory`], except that a file or directory that cannot be read is
+/// an error instead of hashing as if it were empty or absent.
+pub fn hash_directory_strict(dir: &Path) -> Result<String> {
+    hash_entries_reading(&list_content_files_strict(dir)?, true)
+}
+
 /// True when `content` is text this may safely fold: valid UTF-8 with no NUL.
 ///
 /// Both halves are needed, and both are deliberately stricter than git's
@@ -344,6 +350,12 @@ pub(crate) fn fold_crlf(content: &[u8]) -> Cow<'_, [u8]> {
         index += 1;
     }
     Cow::Owned(folded)
+}
+
+/// Whether two files hold the same content once CRLF is folded to LF in text —
+/// the per-file comparison [`hash_entries_eol_insensitive`] makes over a tree.
+pub fn same_content_eol_insensitive(a: &[u8], b: &[u8]) -> bool {
+    a == b || fold_crlf(a) == fold_crlf(b)
 }
 
 /// Hash the same content scope as [`hash_entries`], with CRLF folded to LF in

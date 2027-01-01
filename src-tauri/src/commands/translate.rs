@@ -8,8 +8,7 @@ use crate::commands::agent_workspace::{
     collect_installed_local_skills, find_center_match,
 };
 use crate::core::{
-    error::AppError, llm_api, skill_metadata, skill_store::SkillStore, sync_metadata,
-    translate_api,
+    error::AppError, llm_api, skill_metadata, skill_store::SkillStore, translate_api,
 };
 
 /// LLM endpoints tolerate higher rates; stay polite without slowing small
@@ -162,11 +161,9 @@ pub async fn generate_missing_notes(
             };
             pace(&mut first_request);
             let summary = summarize(&description)?;
-            sync_metadata::with_repo_lock("set skill notes", || {
-                store.set_notes_for_skill(&skill.id, Some(&summary))?;
-                sync_metadata::ensure_skill_metadata_unlocked(&store, &skill.id)
-            })
-            .map_err(AppError::db)?;
+            store
+                .set_note_for_skill(&skill.id, &summary)
+                .map_err(AppError::db)?;
             generated += 1;
         }
 

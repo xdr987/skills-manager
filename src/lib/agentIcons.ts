@@ -17,6 +17,7 @@ const AGENT_ICON_FILES: Record<string, string> = {
   deepseek_harness: "deepseek_harness.svg",
   droid: "droid.svg",
   firebender: "firebender.svg",
+  freebuff: "freebuff.png",
   gemini_cli: "gemini_cli.svg",
   github_copilot: "github_copilot.png",
   gitlab_duo: "gitlab_duo.svg",
@@ -73,4 +74,9 @@ export function agentIconNeedsDarkInvert(agentKey: string): boolean {
 
 export function hasAgentIcon(agentKey: string): boolean {
   return Boolean(AGENT_ICON_FILES[agentKey]);
+}
+
+/** All icon keys available for a user to pick from (e.g. for a custom agent). */
+export function listAgentIconKeys(): string[] {
+  return Object.keys(AGENT_ICON_FILES).sort((a, b) => a.localeCompare(b));
 }

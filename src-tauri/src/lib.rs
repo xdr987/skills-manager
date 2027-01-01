@@ -168,6 +168,8 @@ fn collect_tray_menu_data(store: &core::skill_store::SkillStore) -> TrayMenuData
 
     let synced_pairs_set: HashSet<(String, String)> = store
         .get_all_targets()
+        .ok()
+        .and_then(|rows| core::scenario_service::deployed_records(store, rows).ok())
         .unwrap_or_default()
         .into_iter()
         .filter(|target| coding_set.contains(target.tool.as_str()))
@@ -497,7 +499,7 @@ pub(crate) fn refresh_tray_menu<R: tauri::Runtime>(
 static TRAY_REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
 const TRAY_REFRESH_DEBOUNCE: Duration = Duration::from_millis(300);
 
-pub(crate) fn schedule_tray_refresh(app: &tauri::AppHandle) {
+pub(crate) fn schedule_tray_refresh<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     if TRAY_REFRESH_PENDING.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -1085,13 +1087,19 @@ pub fn run() {
             commands::tools::set_custom_tool_project_path,
             commands::tools::reset_custom_tool_project_path,
             commands::tools::add_custom_tool,
+            commands::tools::set_custom_tool_icon,
             commands::tools::remove_custom_tool,
             // Skills
+            commands::new_repo_skills::get_new_repo_skills,
+            commands::new_repo_skills::dismiss_new_repo_skills,
             commands::skills::get_managed_skills,
             commands::skills::get_skills_for_preset,
             commands::skills::get_skill_document,
             commands::skills::get_source_skill_document,
             commands::skills::get_skill_source_diff,
+            commands::skills::list_skill_files,
+            commands::skills::read_skill_file,
+            commands::skills::reveal_skill_folder,
             commands::skills::delete_managed_skill,
             commands::skills::delete_managed_skills,
             commands::skills::install_local,
@@ -1109,7 +1117,7 @@ pub fn run() {
             commands::skills::detach_local_skill_source,
             commands::skills::get_all_tags,
             commands::skills::set_skill_tags,
-            commands::skills::set_skill_notes,
+            commands::skills::set_skill_note,
             commands::skills::rename_tag,
             commands::skills::delete_tag,
             commands::skills::cancel_install,
@@ -1121,8 +1129,6 @@ pub fn run() {
             // Sync
             commands::sync::sync_skill_to_tool,
             commands::sync::unsync_skill_from_tool,
-            commands::sync::get_skill_tool_toggles,
-            commands::sync::set_skill_tool_toggle,
             // Scan
             commands::scan::scan_local_skills,
             commands::scan::import_existing_skill,
@@ -1140,6 +1146,7 @@ pub fn run() {
             commands::settings::get_central_repo_warnings,
             commands::settings::set_central_repo_path,
             commands::settings::open_central_repo_folder,
+            commands::settings::open_external_url,
             commands::settings::check_app_update,
             commands::settings::update_install_blocker,
             commands::settings::get_diagnostic_info,
@@ -1188,6 +1195,7 @@ pub fn run() {
             commands::projects::get_project_skill_document,
             commands::projects::import_project_skill_to_center,
             commands::projects::export_skill_to_project,
+            commands::projects::add_preset_to_project,
             commands::projects::update_project_skill_to_center,
             commands::projects::update_project_skill_from_center,
             commands::projects::toggle_project_skill,
@@ -1208,7 +1216,7 @@ pub fn run() {
             commands::presets::delete_preset,
             commands::presets::switch_preset,
             commands::presets::apply_preset_to_default,
-            commands::presets::apply_preset_to_coding_agents,
+            commands::presets::add_preset_to_agents,
             commands::presets::add_skill_to_preset,
             commands::presets::remove_skill_from_preset,
             commands::presets::reorder_presets,

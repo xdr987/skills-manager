@@ -15,6 +15,11 @@ export interface ToolInfo {
   project_relative_skills_dir: string | null;
   has_project_path_override: boolean;
   category: ToolCategory;
+  icon: string | null;
+  /** Folders the agent reads besides `skills_dir`, e.g. `~/.agents/skills`. */
+  also_reads: string[];
+  /** Other installed agents that read `skills_dir`. */
+  read_by: string[];
 }
 
 export interface ManagedSkill {
@@ -39,7 +44,8 @@ export interface ManagedSkill {
   targets: SkillTarget[];
   preset_ids: string[];
   tags: string[];
-  notes: string | null;
+  /** The user's own note, kept only in this device's database ("" when none). */
+  note: string;
 }
 
 export interface SkillTarget {
@@ -50,15 +56,6 @@ export interface SkillTarget {
   mode: string;
   status: string;
   synced_at: number | null;
-}
-
-export interface SkillToolToggle {
-  tool: string;
-  display_name: string;
-  installed: boolean;
-  globally_enabled: boolean;
-  enabled: boolean;
-  deployed: boolean;
 }
 
 export interface SkillDocument {
@@ -76,12 +73,28 @@ export interface SourceSkillDocument {
   revision: string;
 }
 
+/** A file in a skill's central copy (same scope as the content hash and the diff). */
+export interface SkillFile {
+  relative_path: string;
+  size: number;
+  executable: boolean;
+}
+
+export interface SkillFileContent {
+  relative_path: string;
+  content_kind: "text" | "binary" | "too_large";
+  /** Present only when `content_kind === "text"`. */
+  text: string | null;
+}
+
 export type SkillSourceDiffStatus = "added" | "removed" | "modified";
 export type SkillSourceDiffContentKind =
   | "text"
   | "binary"
   | "too_large"
-  | "permission_only";
+  | "permission_only"
+  /** Text past the preview's total budget, listed without its content. */
+  | "omitted";
 
 export interface SkillSourceDiffEntry {
   relative_path: string;
@@ -98,6 +111,8 @@ export interface SkillSourceDiff {
   source_label: string;
   revision: string;
   entries: SkillSourceDiffEntry[];
+  /** More files differ than `entries` lists; the scan stopped at its limit. */
+  truncated: boolean;
 }
 
 export interface Preset {
@@ -185,6 +200,8 @@ export interface ProjectSkill {
   sync_status: "project_only" | "in_sync" | "project_newer" | "center_newer" | "diverged";
   center_skill_id: string | null;
   notes: string | null;
+  /** Set when the skill comes from a folder the agent also reads (#696). Read-only. */
+  shared_from?: string | null;
 }
 
 export interface ProjectSkillDocument {
@@ -231,13 +248,18 @@ export const addCustomTool = (
   displayName: string,
   skillsDir: string,
   projectRelativeSkillsDir?: string,
+  icon?: string | null,
 ) =>
   invoke<void>("add_custom_tool", {
     key,
     displayName,
     skillsDir,
     projectRelativeSkillsDir: projectRelativeSkillsDir ?? null,
+    icon: icon ?? null,
   });
+
+export const setCustomToolIcon = (key: string, icon: string | null) =>
+  invoke<void>("set_custom_tool_icon", { key, icon });
 
 export const removeCustomTool = (key: string) =>
   invoke<void>("remove_custom_tool", { key });
@@ -261,12 +283,23 @@ export const getSourceSkillDocument = (skillId: string) =>
 export const getSkillSourceDiff = (skillId: string) =>
   invoke<SkillSourceDiff>("get_skill_source_diff", { skillId });
 
+export const listSkillFiles = (skillId: string) =>
+  invoke<SkillFile[]>("list_skill_files", { skillId });
+
+export const readSkillFile = (skillId: string, relativePath: string) =>
+  invoke<SkillFileContent>("read_skill_file", { skillId, relativePath });
+
+export const revealSkillFolder = (skillId: string) =>
+  invoke<void>("reveal_skill_folder", { skillId });
+
 export const deleteManagedSkill = (skillId: string) =>
-  invoke<void>("delete_managed_skill", { skillId });
+  invoke<BatchDeleteSkillsResult>("delete_managed_skill", { skillId });
 
 export interface BatchDeleteSkillsResult {
   deleted: number;
   failed: string[];
+  /** Agents' copies left in place because they were edited, as paths. */
+  kept_copies: string[];
 }
 
 export interface InstallLocalResult {
@@ -303,14 +336,16 @@ export interface SkillInstallItem {
 export const previewGitInstall = (repoUrl: string) =>
   invoke<GitPreviewResult>("preview_git_install", { repoUrl });
 
+/** Resolves to the ids of the installed skills. */
 export const confirmGitInstall = (repoUrl: string, tempDir: string, items: SkillInstallItem[]) =>
-  invoke<void>("confirm_git_install", { repoUrl, tempDir, items });
+  invoke<string[]>("confirm_git_install", { repoUrl, tempDir, items });
 
 export const cancelGitPreview = (tempDir: string) =>
   invoke<void>("cancel_git_preview", { tempDir });
 
+/** Resolves to the id of the installed skill. */
 export const installFromSkillssh = (source: string, skillId: string) =>
-  invoke<void>("install_from_skillssh", { source, skillId });
+  invoke<string>("install_from_skillssh", { source, skillId });
 
 export const cancelInstall = (key: string) =>
   invoke<boolean>("cancel_install", { key });
@@ -326,6 +361,19 @@ export const checkAllSkillUpdates = (force?: boolean) =>
     force: force ?? false,
   });
 
+export interface NewRepoSkills {
+  /** What the Git preview takes. */
+  url: string;
+  /** Skill directories relative to the repository root. */
+  paths: string[];
+}
+
+/** Skills a repository in the library has added, neither installed nor dismissed. */
+export const getNewRepoSkills = () => invoke<NewRepoSkills[]>("get_new_repo_skills");
+
+export const dismissNewRepoSkills = ({ url, paths }: NewRepoSkills) =>
+  invoke<void>("dismiss_new_repo_skills", { url, paths });
+
 export interface UpdateSkillResult {
   skill: ManagedSkill;
   /** False when a monorepo commit didn't touch this skill's subdirectory. */
@@ -340,12 +388,17 @@ export interface UpdateSkillResult {
    * approves that list at that revision and nothing else.
    */
   removal_approval: string | null;
+  /** Edited agent copies left on the old version, as paths. The library was updated. */
+  kept_copies: string[];
 }
 
 export interface PendingRemoval {
-  /** `"library"`, or the agent key whose deployed copy holds it. */
-  location: string;
   path: string;
+  /**
+   * `"removed"`: the new version does not have it. `"overwritten"`: the user
+   * changed it, and the new version writes over the change.
+   */
+  kind: "removed" | "overwritten";
 }
 
 /** `approvedRemovals` carries back `removal_approval` from a declined call. */
@@ -356,10 +409,13 @@ export const updateSkill = (skillId: string, approvedRemovals?: string | null) =
   });
 
 export interface BatchUpdateSkillsResult {
+  source_gone: string[];
   refreshed: number;
   unchanged: number;
-  /** Skills left alone because updating would have removed files. */
-  held_back: string[];
+  /** Skills left alone because updating would have removed or overwritten files. */
+  held_back_ids: string[];
+  /** Updated skills with an edited agent copy left on the old version. */
+  kept_copies: string[];
   failed: string[];
 }
 
@@ -372,6 +428,8 @@ export interface ReimportSkillResult {
   pending_removals: PendingRemoval[];
   /** Approves exactly `pending_removals` — see UpdateSkillResult. */
   removal_approval: string | null;
+  /** See UpdateSkillResult. */
+  kept_copies: string[];
 }
 
 export const reimportLocalSkill = (skillId: string, approvedRemovals?: string | null) =>
@@ -395,6 +453,7 @@ export const detachLocalSkillSource = (skillId: string) =>
   invoke<ManagedSkill>("detach_local_skill_source", { skillId });
 
 export interface BatchImportResult {
+  skill_ids: string[];
   imported: number;
   skipped: number;
   errors: string[];
@@ -408,8 +467,8 @@ export const getAllTags = () => invoke<string[]>("get_all_tags");
 export const setSkillTags = (skillId: string, tags: string[]) =>
   invoke<void>("set_skill_tags", { skillId, tags });
 
-export const setSkillNotes = (skillId: string, notes: string) =>
-  invoke<void>("set_skill_notes", { skillId, notes });
+export const setSkillNote = (skillId: string, note: string) =>
+  invoke<void>("set_skill_note", { skillId, note });
 
 export const renameTag = (oldName: string, newName: string) =>
   invoke<void>("rename_tag", { oldName, newName });
@@ -436,19 +495,17 @@ export const generateMissingNotes = () =>
 export const syncSkillToTool = (skillId: string, tool: string) =>
   invoke<void>("sync_skill_to_tool", { skillId, tool });
 
-export const unsyncSkillFromTool = (skillId: string, tool: string) =>
-  invoke<void>("unsync_skill_from_tool", { skillId, tool });
-
-export const getSkillToolToggles = (skillId: string, presetId: string) =>
-  invoke<SkillToolToggle[]>("get_skill_tool_toggles", { skillId, presetId });
-
-export const setSkillToolToggle = (
+/** Refused with a `target_conflict` when the agent's copy holds content the
+ *  library lacks; `force` deletes it anyway. The skill goes from every agent
+ *  reading that folder: `sharedWith` are the keys of those the user was told
+ *  about (`tool.read_by`), and it is refused when there are more. Ask first
+ *  (see `useGuardedRemoval`). */
+export const unsyncSkillFromTool = (
   skillId: string,
-  presetId: string,
   tool: string,
-  enabled: boolean
-) =>
-  invoke<void>("set_skill_tool_toggle", { skillId, presetId, tool, enabled });
+  force: boolean,
+  sharedWith: string[]
+) => invoke<void>("unsync_skill_from_tool", { skillId, tool, force, sharedWith });
 
 // ── Scan ──
 
@@ -773,8 +830,6 @@ export const gitBackupRestoreVersion = (tag: string) =>
 
 export const getPresets = () => invoke<Preset[]>("get_presets");
 
-export const getActivePreset = () =>
-  invoke<Preset | null>("get_active_preset");
 
 export const createPreset = (name: string, description?: string, icon?: string) =>
   invoke<Preset>("create_preset", {
@@ -805,6 +860,14 @@ export const switchPreset = (id: string) =>
 
 export const applyPresetToDefault = (id: string) =>
   invoke<void>("apply_preset_to_default", { id });
+
+/** Deploy what `agents` lack of a preset, all or nothing when something is in
+ *  the way. Resolves to why each item that could not be written failed. */
+export const addPresetToAgents = (presetId: string, agents: string[]) =>
+  invoke<string[]>("add_preset_to_agents", { presetId, agents });
+
+export const addPresetToProject = (presetId: string, projectId: string, agents: string[]) =>
+  invoke<void>("add_preset_to_project", { presetId, projectId, agents });
 
 export const addSkillToPreset = (skillId: string, presetId: string) =>
   invoke<void>("add_skill_to_preset", { skillId, presetId });
@@ -880,8 +943,9 @@ export const slugifySkillNames = (names: string[]) =>
 
 // ── Agent Local Workspace ──
 
-export const getGlobalLocalSkills = (agent: string) =>
-  invoke<ProjectSkill[]>("get_global_local_skills", { agent });
+/** `ownOnly` leaves out the folders the agent also reads. */
+export const getGlobalLocalSkills = (agent: string, ownOnly = false) =>
+  invoke<ProjectSkill[]>("get_global_local_skills", { agent, ownOnly });
 
 export const getGlobalLocalSkillDocument = (agent: string, skillRelativePath: string) =>
   invoke<ProjectSkillDocument>("get_global_local_skill_document", { agent, skillRelativePath });

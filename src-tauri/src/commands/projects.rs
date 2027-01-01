@@ -14,7 +14,7 @@ use crate::core::skill_store::{ProjectRecord, SkillRecord, SkillStore};
 use crate::core::timing::should_log_first_or_slow;
 use crate::core::{
     error::AppError, file_manager, installer, project_scanner, sync_engine, sync_metadata,
-    tool_adapters,
+    tool_adapters, tool_service,
 };
 
 #[derive(Serialize, Default, Debug)]
@@ -93,6 +93,46 @@ fn agent_skill_configs(store: &SkillStore) -> Vec<project_scanner::AgentSkillCon
         .collect()
 }
 
+/// The sync mode for the project skills directory `agent` writes into.
+/// Antigravity does not load a project skill that links outside the
+/// workspace (#653, measured with its CLI on macOS), and every link we deploy
+/// points into the library, which is outside it. So a directory an installed,
+/// enabled Antigravity reads gets copies on every platform, whatever the
+/// setting; the other agents sharing that directory read the copies too.
+fn project_sync_mode(store: &SkillStore, agent: &str, configured_mode: Option<&str>) -> sync_engine::SyncMode {
+    let adapters = tool_adapters::all_tool_adapters(store);
+    let disabled = tool_service::get_disabled_tools(store);
+    if project_dir_read_by_antigravity(agent, &adapters, |adapter| {
+        adapter.is_installed() && !disabled.contains(&adapter.key)
+    }) {
+        sync_engine::SyncMode::Copy
+    } else {
+        sync_engine::configured_sync_mode(configured_mode)
+    }
+}
+
+/// Whether the project skills directory of `agent` is also Antigravity's,
+/// with that same Antigravity adapter `usable`.
+fn project_dir_read_by_antigravity(
+    agent: &str,
+    adapters: &[tool_adapters::ToolAdapter],
+    usable: impl Fn(&tool_adapters::ToolAdapter) -> bool,
+) -> bool {
+    let Some(dir) = adapters
+        .iter()
+        .find(|adapter| adapter.key == agent)
+        .map(|adapter| adapter.project_relative_skills_dir())
+        .filter(|dir| !dir.is_empty())
+    else {
+        return false;
+    };
+    adapters.iter().any(|adapter| {
+        adapter.key == sync_engine::ANTIGRAVITY
+            && adapter.project_relative_skills_dir() == dir
+            && usable(adapter)
+    })
+}
+
 fn linked_workspace_agent_key(rec: &ProjectRecord) -> String {
     rec.linked_agent_key
         .clone()
@@ -141,6 +181,10 @@ fn resolve_agent_skills_roots(
         .into_iter()
         .find(|adapter| adapter.key == agent)?;
     let project_dir = adapter.project_relative_skills_dir();
+    // An empty project path means no project support, never the workspace root.
+    if project_dir.is_empty() {
+        return None;
+    }
     let skills_root = Path::new(&rec.path).join(project_dir);
     let disabled_root = Path::new(&rec.path).join(format!("{}-disabled", project_dir));
     Some((skills_root, Some(disabled_root)))
@@ -1089,10 +1133,12 @@ pub fn import_project_skill_to_center_internal(
         .as_ref()
         .and_then(|id| all_managed.iter().find(|managed| &managed.id == id));
     if let Some(existing) = matched {
+        // Replaced wholesale, so it must lie inside the library (#422).
+        let central_path = crate::commands::skills::library_dir(&existing.central_path)?;
         let result = installer::install_from_local_to_destination(
             &source_path,
             Some(&existing.name),
-            Path::new(&existing.central_path),
+            &central_path,
         )
         .map_err(AppError::io)?;
         store
@@ -1206,6 +1252,48 @@ pub async fn export_skill_to_project(
     .await?
 }
 
+/// Copy or link the skills of a preset that `agents` lack into a project, as
+/// one batch: if anything is in the way, nothing is written.
+#[tauri::command]
+pub async fn add_preset_to_project(
+    store: State<'_, Arc<SkillStore>>,
+    preset_id: String,
+    project_id: String,
+    agents: Vec<String>,
+) -> Result<(), AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        add_preset_to_project_internal(&store, &preset_id, &project_id, &agents)
+    })
+    .await?
+}
+
+fn add_preset_to_project_internal(
+    store: &SkillStore,
+    preset_id: &str,
+    project_id: &str,
+    agents: &[String],
+) -> Result<(), AppError> {
+    crate::core::scenario_service::ensure_scenario_exists(store, preset_id)?;
+    let skill_ids = store
+        .get_skill_ids_for_scenario(preset_id)
+        .map_err(AppError::db)?;
+    // Its details name two preset skills with one folder name, not something in
+    // the way, which is what the app takes the details of a refusal for.
+    let plan = plan_project_deploy(store, project_id, &skill_ids, agents).map_err(|e| {
+        match &e.details {
+            Some(details) => AppError::invalid_input(
+                details.conflicts.iter().map(|c| c.reason.as_str()).collect::<Vec<_>>().join("; "),
+            ),
+            None => e,
+        }
+    })?;
+    match project_deploy_conflicts(&plan) {
+        Some(conflict) => Err(conflict),
+        None => apply_project_deploy(store, &plan),
+    }
+}
+
 pub fn export_skill_to_project_internal(
     store: &SkillStore,
     skill_id: String,
@@ -1279,65 +1367,74 @@ pub async fn update_project_skill_from_center(
 ) -> Result<(), AppError> {
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        ensure_safe_skill_relative_path(&skill_relative_path)?;
-
-        let record = store
-            .get_project_by_id(&project_id)
-            .map_err(AppError::db)?
-            .ok_or_else(|| AppError::not_found("Workspace not found"))?;
-
-        let configs = agent_skill_configs(&store);
-        let skills = read_workspace_skills(&record, &configs);
-        let skill = skills
-            .iter()
-            .find(|s| s.relative_path == skill_relative_path && s.agent == agent)
-            .ok_or_else(|| AppError::not_found("Skill not found in workspace"))?;
-
-        let all_managed = store.get_all_skills().unwrap_or_default();
-        let managed = find_best_center_match(skill, &all_managed)
-            .ok_or_else(|| AppError::not_found("No matching skill in center"))?;
-
-        // Mirror the global-workspace protection (agent_workspace.rs): never
-        // overwrite a project copy that has unsynced local edits (#225 review).
-        if classify_sync_status(skill, Some(managed)) == "project_newer" {
-            return Err(AppError::invalid_input(
-                "Project skill is newer than the Skills Center version",
-            ));
-        }
-
-        let (skills_root, disabled_root) = resolve_agent_skills_roots(&store, &record, &agent)
-            .ok_or_else(|| AppError::not_found(format!("Unknown agent: {}", agent)))?;
-        let target_path = PathBuf::from(&skill.path);
-        if target_path.starts_with(&skills_root) {
-            ensure_dir_within_root(&target_path, &skills_root)?;
-        } else if disabled_root
-            .as_ref()
-            .map(|root| target_path.starts_with(root))
-            .unwrap_or(false)
-        {
-            let disabled_root = disabled_root.expect("checked above");
-            ensure_dir_within_root(&target_path, &disabled_root)?;
-        } else {
-            return Err(AppError::invalid_input("Invalid skill directory path"));
-        }
-
-        let source = PathBuf::from(&managed.central_path);
-        let configured_mode = store.get_setting("sync_mode").map_err(AppError::db)?;
-        let mode = sync_engine::sync_mode_for_tool(&agent, configured_mode.as_deref());
-        // UserConfirmed: this intentionally replaces an existing project copy
-        // the user chose to update, and project deployments never create
-        // `skill_targets` rows, so no record could vouch for it. The
-        // project_newer check above is the guard that makes this safe.
-        sync_engine::sync_skill(
-            &source,
-            &target_path,
-            mode,
-            sync_engine::ReplacePolicy::UserConfirmed,
-        )
-        .map_err(AppError::io)?;
-        Ok(())
+        update_project_skill_from_center_internal(&store, &project_id, &skill_relative_path, &agent)
     })
     .await?
+}
+
+fn update_project_skill_from_center_internal(
+    store: &SkillStore,
+    project_id: &str,
+    skill_relative_path: &str,
+    agent: &str,
+) -> Result<(), AppError> {
+    ensure_safe_skill_relative_path(skill_relative_path)?;
+
+    let record = store
+        .get_project_by_id(project_id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| AppError::not_found("Workspace not found"))?;
+
+    let configs = agent_skill_configs(store);
+    let skills = read_workspace_skills(&record, &configs);
+    let skill = skills
+        .iter()
+        .find(|s| s.relative_path == skill_relative_path && s.agent == agent)
+        .ok_or_else(|| AppError::not_found("Skill not found in workspace"))?;
+
+    let all_managed = store.get_all_skills().unwrap_or_default();
+    let managed = find_best_center_match(skill, &all_managed)
+        .ok_or_else(|| AppError::not_found("No matching skill in center"))?;
+
+    // Mirror the global-workspace protection (agent_workspace.rs): never
+    // overwrite a project copy that has unsynced local edits (#225 review).
+    if classify_sync_status(skill, Some(managed)) == "project_newer" {
+        return Err(AppError::invalid_input(
+            "Project skill is newer than the Skills Center version",
+        ));
+    }
+
+    let (skills_root, disabled_root) = resolve_agent_skills_roots(store, &record, agent)
+        .ok_or_else(|| AppError::not_found(format!("Unknown agent: {}", agent)))?;
+    let target_path = PathBuf::from(&skill.path);
+    if target_path.starts_with(&skills_root) {
+        ensure_dir_within_root(&target_path, &skills_root)?;
+    } else if disabled_root
+        .as_ref()
+        .map(|root| target_path.starts_with(root))
+        .unwrap_or(false)
+    {
+        let disabled_root = disabled_root.expect("checked above");
+        ensure_dir_within_root(&target_path, &disabled_root)?;
+    } else {
+        return Err(AppError::invalid_input("Invalid skill directory path"));
+    }
+
+    let source = PathBuf::from(&managed.central_path);
+    let configured_mode = store.get_setting("sync_mode").map_err(AppError::db)?;
+    let mode = project_sync_mode(store, agent, configured_mode.as_deref());
+    // UserConfirmed: this intentionally replaces an existing project copy
+    // the user chose to update, and project deployments never create
+    // `skill_targets` rows, so no record could vouch for it. The
+    // project_newer check above is the guard that makes this safe.
+    sync_engine::sync_skill(
+        &source,
+        &target_path,
+        mode,
+        sync_engine::ReplacePolicy::UserConfirmed,
+    )
+    .map_err(AppError::io)?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1419,6 +1516,7 @@ pub fn delete_project_skill_internal(
     };
 
     ensure_dir_within_root(&target, &target_root)?;
+    refuse_library_dir(&target)?;
     // Check the directory that is about to go, not one found by name: the
     // enabled and disabled slots can hold different things.
     if !force {
@@ -1446,10 +1544,27 @@ pub fn remove_planned_project_copy(
         .find(|root| path.starts_with(root))
         .ok_or_else(|| AppError::invalid_input("Invalid skill directory path"))?;
     ensure_dir_within_root(&path, &root)?;
+    refuse_library_dir(&path)?;
     if !force {
         ensure_removable(store, &record, &path)?;
     }
     remove_workspace_skill_target(&path)
+}
+
+/// A project's skills folder can be a link to the library. What it lists is
+/// then the library's own folders, which no removal from a project may delete,
+/// `force` or not.
+fn refuse_library_dir(target: &Path) -> Result<(), AppError> {
+    if !sync_engine::is_library_dir(target, "copy", None).map_err(AppError::io)? {
+        return Ok(());
+    }
+    Err(AppError::target_conflict(
+        "Refusing to remove a skill from the library: this project's skills folder is a link to it",
+        vec![TargetConflictDetail {
+            path: target.to_string_lossy().to_string(),
+            reason: "is the library's own folder".to_string(),
+        }],
+    ))
 }
 
 /// Refuse unless what sits at `target` is a scanned project skill whose
@@ -1516,6 +1631,19 @@ pub struct ProjectAgentGroup {
     pub skills_root: String,
     #[serde(skip)]
     pub disabled_root: Option<PathBuf>,
+}
+
+/// Why [`project_agent_group`] found nothing for `agent`: no such agent, or
+/// one without a skills directory in this project.
+pub fn no_project_agent(store: &SkillStore, agent: &str) -> AppError {
+    let known = tool_adapters::all_tool_adapters(store)
+        .iter()
+        .any(|adapter| adapter.key == agent);
+    AppError::not_found(if known {
+        format!("{agent} has no skills directory in this project")
+    } else {
+        tool_service::unknown_agent(store, agent)
+    })
 }
 
 /// Resolve any agent key to the project directory it writes into. Warp, Cline
@@ -1648,7 +1776,7 @@ pub fn plan_project_deploy(
     let mut groups: Vec<ProjectAgentGroup> = Vec::new();
     for agent in agents {
         let group = project_agent_group(store, &project, agent)
-            .ok_or_else(|| AppError::not_found(format!("Unknown agent: {}", agent)))?;
+            .ok_or_else(|| no_project_agent(store, agent))?;
         if project.workspace_type != "linked" {
             let row = rows
                 .iter()
@@ -1700,8 +1828,22 @@ pub fn plan_project_deploy(
                 .chain(disabled_path)
                 .find(|path| std::fs::symlink_metadata(path).is_ok());
 
+            // The project may keep this very skill in a subfolder; a second copy
+            // at the top would load twice.
+            let nested = variants.iter().find(|v| {
+                v.agent == group.key
+                    && find_best_center_match(v, &all_managed).is_some_and(|m| m.id == skill.id)
+            });
+
             let (state, sync_status, path) = match occupied {
-                None => (ProjectDeployState::Create, None, enabled_path),
+                None => match nested {
+                    Some(variant) => (
+                        ProjectDeployState::AlreadyDeployed,
+                        Some(classify_sync_status(variant, Some(&skill))),
+                        PathBuf::from(&variant.path),
+                    ),
+                    None => (ProjectDeployState::Create, None, enabled_path),
+                },
                 Some(path) => {
                     let variant = find_variant(&variants, &group.key, &dir_name);
                     let matched = variant.and_then(|v| find_best_center_match(v, &all_managed));
@@ -1812,7 +1954,7 @@ pub fn apply_project_deploy(
         if let Some(parent) = target_dir.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mode = sync_engine::sync_mode_for_tool(&target.agent, configured_mode.as_deref());
+        let mode = project_sync_mode(store, &target.agent, configured_mode.as_deref());
         sync_engine::sync_skill(
             &target.source,
             &target_dir,
@@ -1862,25 +2004,25 @@ fn removal_is_safe(
             }
         });
     }
-    // A real copy needs equal hashes *and* nothing the library copy lacks:
-    // the hash skips `.gitignore`, `.git` and links, so equal hashes alone
-    // would let those go with it (#593). An unreadable entry is not proof of
-    // absence, so an error here is unsafe too.
+    // Equal hashes are not enough for a real copy: the hash skips `.gitignore`,
+    // `.git` and links, which would go with it (#593). A copy that cannot be
+    // read is unsafe too.
     sync_status == "in_sync"
         && matched.is_some_and(|managed| {
-            crate::core::removals::removed_paths(
+            sync_engine::copy_is_unedited(
                 Path::new(&variant.path),
                 Path::new(&managed.central_path),
+                &[],
             )
-            .is_ok_and(|extra| extra.is_empty())
+            .unwrap_or(false)
         })
 }
 
 /// Why a copy is not safe to remove. An in-sync copy can only be unsafe
-/// because it holds entries the hash does not see.
+/// because of something the hash does not see.
 fn unsafe_removal_reason(sync_status: &str) -> String {
     if sync_status == "in_sync" {
-        "has content not in the library (files the library copy lacks, such as .gitignore, .git or links)".to_string()
+        "has content not in the library (it differs in something like .gitignore, .git, links or execute bits)".to_string()
     } else {
         format!("has content not in the library (sync status: {sync_status})")
     }
@@ -1905,7 +2047,7 @@ pub fn plan_project_undeploy(
         let mut groups: Vec<ProjectAgentGroup> = Vec::new();
         for agent in agents {
             let group = project_agent_group(store, &project, agent)
-                .ok_or_else(|| AppError::not_found(format!("Unknown agent: {}", agent)))?;
+                .ok_or_else(|| no_project_agent(store, agent))?;
             if !groups.iter().any(|existing| existing.key == group.key) {
                 groups.push(group);
             }
@@ -1933,6 +2075,8 @@ pub fn plan_project_undeploy(
         if !skill_ids.contains(&matched.id) {
             continue;
         }
+        // Here, so that a dry run says it and nothing else is removed first.
+        refuse_library_dir(Path::new(&variant.path))?;
         let sync_status = classify_sync_status(variant, Some(matched));
         plan.push(ProjectRemovalTarget {
             skill_id: matched.id.clone(),
@@ -1946,6 +2090,48 @@ pub fn plan_project_undeploy(
         });
     }
     Ok(plan)
+}
+
+/// The planned removals in a folder that installed agents outside `agents`
+/// read as well, and who they are.
+///
+/// Folders are compared by physical location: repositories link one agent's
+/// folder to another's. An agent that also scans `~/.agents/skills` reads the
+/// folder of that name in a project too.
+pub fn project_removals_shared_with_others(
+    store: &SkillStore,
+    rec: &ProjectRecord,
+    plan: &[ProjectRemovalTarget],
+    agents: &[String],
+) -> Vec<(String, Vec<String>)> {
+    let resolved = |dir: &Path| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let project = Path::new(&rec.path);
+    let others: Vec<(String, Vec<PathBuf>)> = tool_adapters::all_tool_adapters(store)
+        .into_iter()
+        .filter(|adapter| adapter.is_installed() && !agents.contains(&adapter.key))
+        .map(|adapter| {
+            let own = std::iter::once(adapter.project_relative_skills_dir());
+            let dirs = own
+                .chain(adapter.additional_scan_dirs.iter().map(String::as_str))
+                // A custom agent may have no project folder.
+                .filter(|dir| !dir.is_empty())
+                .map(|dir| resolved(&project.join(dir)))
+                .collect();
+            (adapter.key, dirs)
+        })
+        .collect();
+    plan.iter()
+        .filter_map(|target| {
+            // A disabled copy is in nobody's folder.
+            let place = resolved(Path::new(&target.path).parent()?);
+            let readers: Vec<String> = others
+                .iter()
+                .filter(|(_, dirs)| dirs.iter().any(|dir| place.starts_with(dir)))
+                .map(|(key, _)| key.clone())
+                .collect();
+            (!readers.is_empty()).then(|| (target.path.clone(), readers))
+        })
+        .collect()
 }
 
 /// The refusal for removals that could lose content. `None` when all are safe.
@@ -2104,6 +2290,27 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
 
+    #[test]
+    fn rovo_has_no_project_target_without_an_override() {
+        let tmp = tempdir().unwrap();
+        let store = SkillStore::new(&tmp.path().join("skills.db")).unwrap();
+        let record = super::prepare_project_record(&store, tmp.path()).unwrap();
+
+        assert!(super::resolve_agent_skills_roots(&store, &record, "rovo").is_none());
+        assert!(super::project_agent_targets_for_record(&store, &record)
+            .iter()
+            .all(|target| target.key != "rovo"));
+
+        store
+            .set_setting("custom_tool_project_paths", r#"{"rovo":".custom/skills"}"#)
+            .unwrap();
+        let (root, _) = super::resolve_agent_skills_roots(&store, &record, "rovo").unwrap();
+        assert_eq!(
+            root,
+            std::path::Path::new(&record.path).join(".custom/skills")
+        );
+    }
+
     /// Several agents share `.agents/skills` in a project, and their row carries
     /// the first one's key. That agent being off must not take the directory
     /// away from Warp; only all of them being off does. Which agent comes first
@@ -2241,6 +2448,7 @@ mod tests {
             in_center: true,
             sync_status: "project_only".to_string(),
             center_skill_id: Some("skill-1".to_string()),
+            shared_from: None,
             notes: None,
             last_modified_at,
             content_hash,
@@ -2269,6 +2477,7 @@ mod tests {
             in_center: false,
             sync_status: "project_only".to_string(),
             center_skill_id: None,
+            shared_from: None,
             notes: None,
             last_modified_at: Some(1_000),
             content_hash,
@@ -2941,6 +3150,56 @@ mod project_plan_tests {
     }
 
     #[test]
+    fn adding_a_preset_to_a_project_writes_what_is_missing_or_nothing() {
+        let fx = fixture(&["claude_code"]);
+        fx.store
+            .insert_scenario(&crate::core::skill_store::ScenarioRecord {
+                id: "web".to_string(),
+                name: "Web".to_string(),
+                description: None,
+                icon: None,
+                sort_order: 0,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        for name in ["alpha", "beta"] {
+            library_skill(&fx, name, name, "# Library");
+            fx.store.add_skill_to_scenario("web", name).unwrap();
+        }
+        let root = fx.repo.join(".claude/skills");
+        let add = || {
+            add_preset_to_project_internal(&fx.store, "web", &fx.project_id, &["claude_code".into()])
+        };
+        fs::create_dir_all(root.join("beta")).unwrap();
+        fs::write(root.join("beta/notes.txt"), "mine").unwrap();
+
+        assert_eq!(conflict_paths(&add().unwrap_err()), [root.join("beta")]);
+        assert!(!root.join("alpha").exists(), "half a preset was installed");
+
+        fs::remove_dir_all(root.join("beta")).unwrap();
+        add().unwrap();
+        assert!(root.join("alpha/SKILL.md").is_file() && root.join("beta/SKILL.md").is_file());
+        add().unwrap();
+
+        // Kept in a subfolder, it is there: no second copy at the top.
+        fs::create_dir_all(root.join("group")).unwrap();
+        fs::rename(root.join("beta"), root.join("group/beta")).unwrap();
+        add().unwrap();
+        assert!(!root.join("beta").exists());
+
+        // Two members with one folder name are not "something in the way".
+        library_skill(&fx, "twin", "other/gamma", "# Other");
+        library_skill(&fx, "gamma", "gamma", "# Gamma");
+        for id in ["twin", "gamma"] {
+            fx.store.add_skill_to_scenario("web", id).unwrap();
+        }
+        let err = add().unwrap_err();
+        assert!(err.details.is_none());
+        assert!(err.message.contains("gamma"), "{err}");
+    }
+
+    #[test]
     fn deploy_plan_creates_then_recognizes_the_same_skill_without_writing_on_plan() {
         let fx = fixture(&["claude_code"]);
         let demo = library_skill(&fx, "s-demo", "demo", "# Demo");
@@ -3124,6 +3383,24 @@ mod project_plan_tests {
         assert!(fx.repo.join(".claude/skills/mine/SKILL.md").is_file());
     }
 
+    /// With the project's skills folder linked to the library, removing a skill
+    /// from the project deleted it from the library.
+    #[cfg(unix)]
+    #[test]
+    fn delete_never_reaches_the_library_through_a_linked_skills_folder() {
+        let fx = fixture(&["claude_code"]);
+        let demo = library_skill(&fx, "s-demo", "demo", "# Demo");
+        fs::remove_dir(fx.repo.join(".claude/skills")).unwrap();
+        std::os::unix::fs::symlink(central_repo::skills_dir(), fx.repo.join(".claude/skills")).unwrap();
+
+        let err = delete_project_skill_internal(&fx.store, fx.project_id.clone(), "demo".into(), "claude_code".into(), true).unwrap_err();
+
+        assert_eq!(conflict_paths(&err).len(), 1);
+        assert!(Path::new(&demo.central_path).join("SKILL.md").is_file());
+        let plan = plan_project_undeploy(&fx.store, &fx.project_id, &ids(&[&demo]), &[]);
+        assert_eq!(conflict_paths(&plan.unwrap_err()).len(), 1, "a dry run says so too");
+    }
+
     /// A directory the scanner does not recognize as a skill (no SKILL.md)
     /// cannot be judged, so without force it is not deleted either.
     #[test]
@@ -3217,8 +3494,8 @@ mod project_plan_tests {
     }
 
     /// Equal hashes do not prove a copy holds nothing of its own: the hash
-    /// skips `.gitignore`, `.git` and links (#593). Anything in the copy that
-    /// the library copy lacks makes the removal unsafe.
+    /// skips `.gitignore`, `.git` and links (#593). Any difference there makes
+    /// the removal unsafe.
     #[cfg(unix)]
     #[test]
     fn undeploy_refuses_an_in_sync_copy_holding_entries_the_library_lacks() {
@@ -3226,7 +3503,10 @@ mod project_plan_tests {
         fx.store.set_setting("sync_mode", "copy").unwrap();
         let demo = library_skill(&fx, "s-demo", "demo", "# Demo");
         let copy = fx.repo.join(".claude/skills/demo");
-        let extras: [(&str, fn(&Path)); 3] = [
+        fs::create_dir_all(Path::new(&demo.central_path).join("sub")).unwrap();
+        fs::write(Path::new(&demo.central_path).join("sub/.gitignore"), "*.log\n").unwrap();
+        let extras: [(&str, fn(&Path)); 4] = [
+            ("changed .gitignore", |copy| fs::write(copy.join("sub/.gitignore"), "mine\n").unwrap()),
             (".gitignore", |copy| fs::write(copy.join(".gitignore"), "secrets/\n").unwrap()),
             (".git", |copy| {
                 fs::create_dir_all(copy.join(".git")).unwrap();
@@ -3311,6 +3591,52 @@ mod project_plan_tests {
         assert!(fx.store.get_all_skills().unwrap().is_empty());
     }
 
+    /// Updating a library skill from a project replaces its directory, so a
+    /// record that points outside the library is refused and that folder kept
+    /// (#422).
+    #[test]
+    fn import_over_a_record_outside_the_library_is_refused() {
+        let fx = fixture(&["claude_code"]);
+        let outside = central_repo::skills_dir().join("../outside");
+        write_skill(&outside, "demo", "# Old");
+        fs::write(outside.join("keep.txt"), "mine").unwrap();
+        let hash = content_hash::hash_entries(&content_hash::list_content_files(&outside));
+        fx.store
+            .insert_skill(&SkillRecord {
+                id: "s-demo".to_string(),
+                name: "demo".to_string(),
+                description: None,
+                source_type: "local".to_string(),
+                source_ref: None,
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: outside.to_string_lossy().to_string(),
+                content_hash: Some(hash),
+                enabled: true,
+                created_at: 0,
+                updated_at: 0,
+                status: "ok".to_string(),
+                update_status: "local_only".to_string(),
+                last_checked_at: None,
+                last_check_error: None,
+            })
+            .unwrap();
+        write_skill(&fx.repo.join(".claude/skills/demo"), "demo", "# New");
+
+        let result = import_project_skill_to_center_internal(
+            &fx.store,
+            fx.project_id.clone(),
+            "demo".into(),
+            "claude_code".into(),
+            true,
+        );
+        assert!(result.is_err(), "got {result:?}");
+        assert_eq!(fs::read_to_string(outside.join("keep.txt")).unwrap(), "mine");
+    }
+
     #[test]
     fn import_creates_a_library_skill_with_metadata_and_audit() {
         let fx = fixture(&["claude_code"]);
@@ -3369,5 +3695,71 @@ mod project_plan_tests {
         }
         assert!(plan_project_import(&fx.store, &fx.project_id, "mine", "cursor").is_err());
         assert!(fx.store.get_all_skills().unwrap().is_empty());
+    }
+
+    /// #653: a project directory Antigravity reads gets copies, whichever
+    /// agent's row deploys into it and in whatever order the adapters come;
+    /// not when Antigravity is unusable or the directory is someone else's.
+    #[test]
+    fn project_dir_read_by_antigravity_needs_a_usable_antigravity() {
+        use crate::core::tool_adapters::default_tool_adapters;
+        let adapters = default_tool_adapters();
+        let sharer = adapters
+            .iter()
+            .find(|a| a.key != "antigravity" && a.project_relative_skills_dir() == ".agents/skills")
+            .expect("another agent shares .agents/skills")
+            .key
+            .clone();
+        let all = |_: &crate::core::tool_adapters::ToolAdapter| true;
+        assert!(super::project_dir_read_by_antigravity(&sharer, &adapters, all));
+        assert!(super::project_dir_read_by_antigravity("antigravity", &adapters, all));
+        let mut reversed = default_tool_adapters();
+        reversed.reverse();
+        assert!(super::project_dir_read_by_antigravity(&sharer, &reversed, all));
+
+        let not_antigravity = |a: &crate::core::tool_adapters::ToolAdapter| a.key != "antigravity";
+        assert!(!super::project_dir_read_by_antigravity(&sharer, &adapters, not_antigravity));
+        assert!(!super::project_dir_read_by_antigravity("claude_code", &adapters, all));
+    }
+
+    /// #653: a project directory an installed, enabled Antigravity reads gets
+    /// a copy on every platform, even when another sharing agent's row deploys
+    /// it, and updating it from the library keeps it a copy.
+    #[test]
+    fn a_project_directory_antigravity_reads_gets_copies() {
+        let fx = fixture(&["antigravity", "gitlab_duo"]);
+        let demo = library_skill(&fx, "s-demo", "demo", "# Demo");
+        let plan = plan_project_deploy(&fx.store, &fx.project_id, &ids(&[&demo]), &["gitlab_duo".into()]).unwrap();
+        apply_project_deploy(&fx.store, &plan).unwrap();
+        let target = fx.repo.join(".agents/skills/demo");
+        assert!(!fs::symlink_metadata(&target).unwrap().file_type().is_symlink(), "a copy, not a link");
+        assert!(target.join("SKILL.md").is_file());
+
+        let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(target.join("SKILL.md"))
+            .unwrap()
+            .set_modified(an_hour_ago)
+            .unwrap();
+        let central = central_repo::skills_dir().join("demo/SKILL.md");
+        let v2 = format!("{}\nv2\n", fs::read_to_string(&central).unwrap());
+        fs::write(&central, &v2).unwrap();
+        update_project_skill_from_center_internal(&fx.store, &fx.project_id, "demo", &plan[0].agent).unwrap();
+        assert!(!fs::symlink_metadata(&target).unwrap().file_type().is_symlink(), "still a copy");
+        assert_eq!(fs::read_to_string(target.join("SKILL.md")).unwrap(), v2);
+    }
+
+    /// With Antigravity disabled the shared directory follows the setting.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_directory_without_a_usable_antigravity_keeps_links() {
+        let fx = fixture(&["antigravity", "gitlab_duo"]);
+        fx.store.set_setting("disabled_tools", r#"["antigravity"]"#).unwrap();
+        let demo = library_skill(&fx, "s-demo", "demo", "# Demo");
+        let plan = plan_project_deploy(&fx.store, &fx.project_id, &ids(&[&demo]), &["gitlab_duo".into()]).unwrap();
+        apply_project_deploy(&fx.store, &plan).unwrap();
+        let target = fx.repo.join(".agents/skills/demo");
+        assert!(fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
     }
 }
